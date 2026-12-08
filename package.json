@@ -1,0 +1,58 @@
+{
+  "name": "koishi-plugin-qq-button-menu",
+  "version": "0.1.0",
+  "description": "QQ 消息按钮菜单。自动发现 Koishi 插件命令，支持可视化排版、QQ 回调被动回复和 ctx.qqButtonMenu 服务。",
+  "main": "index.cjs",
+  "types": "index.d.ts",
+  "files": [
+    "index.cjs",
+    "index.d.ts",
+    "lib",
+    "client/index.js"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "peerDependencies": {
+    "koishi": "^4.18.0"
+  },
+  "devDependencies": {
+    "koishi": "4.18.11"
+  },
+  "keywords": [
+    "koishi",
+    "qq",
+    "button",
+    "keyboard",
+    "menu",
+    "markdown"
+  ],
+  "license": "MIT",
+  "author": "Mlnikko",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Mlnikko/Koishi-QQ-Button-Menu.git"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
+  "koishi": {
+    "category": "manage",
+    "description": {
+      "zh": "QQ 消息按钮菜单支持可视化定制 Markdown 卡片和回调按钮、自动发现 Koishi 指令，以及在群里仅 @ 机器人时唤出菜单。"
+    },
+    "service": {
+      "implements": [
+        "qqButtonMenu"
+      ],
+      "optional": [
+        "console"
+      ]
+    },
+    "preview": true
+  }
+}
