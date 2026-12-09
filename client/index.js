@@ -1,6 +1,958 @@
 import { h, ref, computed, onMounted, onUnmounted, onActivated, resolveComponent } from 'vue';
 import { send } from '@koishijs/client';
 
+const MAX_COMMAND_LENGTH = 200;
+const MAX_LABEL_LENGTH = 32;
+const STYLE_ELEMENT_ID = 'qq-button-menu-styles';
+const DATALIST_ID = 'qqbm-discovered-commands';
+
+const REASON_MESSAGES = {
+  unauthorized: '需要管理员权限，请重新登录控制台后重试。',
+  'not implemented': '菜单配置接口未就绪，请确认 koishi-plugin-qq-button-menu 已启用并刷新页面。',
+  timeout: '控制台请求超时，请检查 Koishi 连接后重试。',
+};
+
+const MODE_OPTIONS = [
+  ['auto', '自动', '群聊使用被动回调，私聊直接发送指令'],
+  ['execute', '直接执行', '点击后立即执行对应指令'],
+  ['input', '仅预填', '仅将命令填入输入框，便于补充参数'],
+];
+
+const SCOPE_OPTIONS = [
+  ['both', '私聊与群聊'],
+  ['group', '仅群聊'],
+  ['direct', '仅私聊'],
+];
+
+const CHAT_PERSPECTIVES = [
+  ['group', '群聊'],
+  ['direct', '私聊'],
+];
+
+const ROLE_PERSPECTIVES = [
+  ['user', '普通用户'],
+  ['admin', '管理员'],
+];
+
+const MODE_LABELS = Object.fromEntries(MODE_OPTIONS.map(([v, label]) => [v, label]));
+const SCOPE_LABELS = Object.fromEntries(SCOPE_OPTIONS);
+const MODE_HINTS = Object.fromEntries(MODE_OPTIONS.map(([v, , hint]) => [v, hint]));
+
+const ICON_PATHS = {
+  refresh: ['M2.5 8a5.5 5.5 0 0 1 9.4-3.9L13.5 5.5', 'M13.5 2.5v3h-3', 'M13.5 8a5.5 5.5 0 0 1-9.4 3.9L2.5 10.5', 'M2.5 13.5v-3h3'],
+  check: ['M3.5 8.5l3 3 6-6.5'],
+  warning: ['M8 2.3L14.2 13.2H1.8L8 2.3z', 'M8 6.2v3.6', 'M8 11.6h.01'],
+  search: ['M7 12a5 5 0 1 0 0-10 5 5 0 0 0 0 10z', 'M14 14l-3.2-3.2'],
+  close: ['M4 4l8 8', 'M12 4l-8 8'],
+  plus: ['M8 3v10', 'M3 8h10'],
+  chevronUp: ['M4 10l4-4 4 4'],
+  chevronDown: ['M4 6l4 4 4-4'],
+  chevronRight: ['M6 4l4 4-4 4'],
+  arrowUp: ['M8 12.5V3.5', 'M4.5 7L8 3.5 11.5 7'],
+  arrowDown: ['M8 3.5v9', 'M4.5 9L8 12.5 11.5 9'],
+  trash: ['M3 4.5h10', 'M6 4.5V3h4v1.5', 'M4.5 4.5l.6 8.5h5.8l.6-8.5'],
+  grip: ['M6 4.5h.01', 'M10 4.5h.01', 'M6 8h.01', 'M10 8h.01', 'M6 11.5h.01', 'M10 11.5h.01'],
+  image: ['M2.5 3.5h11v9h-11z', 'M5.5 6.8a.8.8 0 1 0 0-1.6.8.8 0 0 0 0 1.6z', 'M3.5 11.5l3-3 2.2 2.2 2-2 2.8 2.8'],
+  link: ['M6.5 4.5h-2a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h5a2 2 0 0 0 2-2v-2', 'M9.5 2.5h4v4', 'M7.5 8.5l6-6'],
+};
+
+const CSS_TEXT = `
+.qqbm-page {
+  --qqbm-surface: var(--k-card-bg, rgba(128, 128, 128, 0.04));
+  --qqbm-surface-inset: var(--el-fill-color-light, rgba(128, 128, 128, 0.08));
+  --qqbm-surface-hover: var(--el-fill-color, rgba(128, 128, 128, 0.13));
+  --qqbm-border: var(--k-color-divider, rgba(128, 128, 128, 0.22));
+  --qqbm-border-strong: var(--el-border-color, rgba(128, 128, 128, 0.36));
+  --qqbm-divider: var(--k-color-divider, rgba(128, 128, 128, 0.16));
+  --qqbm-accent: var(--el-color-primary, #6366f1);
+  --qqbm-accent-soft: color-mix(in srgb, var(--qqbm-accent) 14%, transparent);
+  --qqbm-accent-border: color-mix(in srgb, var(--qqbm-accent) 48%, transparent);
+  --qqbm-success: var(--el-color-success, #52c41a);
+  --qqbm-warning: var(--el-color-warning, #e6a23c);
+  --qqbm-danger: var(--el-color-danger, #f56c6c);
+  --qqbm-muted: var(--el-text-color-secondary, rgba(154, 160, 172, 0.92));
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 20px 24px 44px;
+  line-height: 1.5;
+  font-size: 13px;
+  box-sizing: border-box;
+}
+.qqbm-page *, .qqbm-page *::before, .qqbm-page *::after { box-sizing: border-box; }
+.qqbm-page ::selection { background: var(--qqbm-accent-soft); }
+.qqbm-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+.qqbm-num { font-variant-numeric: tabular-nums; }
+
+.qqbm-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px 20px;
+  margin-bottom: 16px;
+}
+.qqbm-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.qqbm-title {
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  margin: 0;
+}
+.qqbm-subtitle {
+  margin: 3px 0 0;
+  font-size: 12.5px;
+  color: var(--qqbm-muted);
+}
+.qqbm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.qqbm-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  border: 1px solid var(--qqbm-border);
+  background: var(--qqbm-surface-inset);
+  color: var(--qqbm-muted);
+  white-space: nowrap;
+}
+.qqbm-pill--accent {
+  border-color: var(--qqbm-accent-border);
+  background: var(--qqbm-accent-soft);
+  color: inherit;
+}
+.qqbm-pill--warning {
+  border-color: color-mix(in srgb, var(--qqbm-warning) 42%, transparent);
+  background: color-mix(in srgb, var(--qqbm-warning) 14%, transparent);
+  color: var(--qqbm-warning);
+}
+.qqbm-pill--success {
+  border-color: color-mix(in srgb, var(--qqbm-success) 38%, transparent);
+  background: color-mix(in srgb, var(--qqbm-success) 13%, transparent);
+  color: var(--qqbm-success);
+}
+.qqbm-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.qqbm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--qqbm-border-strong);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease, opacity 150ms ease;
+}
+.qqbm-btn:hover:not(:disabled) {
+  background: var(--qqbm-surface-hover);
+  border-color: var(--qqbm-muted);
+}
+.qqbm-btn:active:not(:disabled) { transform: translateY(0.5px); }
+.qqbm-btn:focus-visible,
+.qqbm-input:focus-visible,
+.qqbm-select:focus-visible,
+.qqbm-switch:focus-visible,
+.qqbm-section-pill:focus-visible,
+.qqbm-seg-btn:focus-visible {
+  outline: 2px solid var(--qqbm-accent);
+  outline-offset: 2px;
+}
+.qqbm-btn:disabled { opacity: 0.42; cursor: not-allowed; }
+.qqbm-btn--primary {
+  background: color-mix(in srgb, var(--qqbm-accent) 86%, #000);
+  border-color: color-mix(in srgb, var(--qqbm-accent) 86%, #000);
+  color: #fff;
+}
+.qqbm-btn--primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--qqbm-accent) 76%, #000);
+  border-color: color-mix(in srgb, var(--qqbm-accent) 76%, #000);
+}
+.qqbm-btn--soft {
+  background: var(--qqbm-accent-soft);
+  border-color: var(--qqbm-accent-border);
+  color: inherit;
+}
+.qqbm-btn--soft:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--qqbm-accent) 22%, transparent);
+  border-color: var(--qqbm-accent);
+}
+.qqbm-btn--danger {
+  background: var(--qqbm-danger);
+  border-color: var(--qqbm-danger);
+  color: #fff;
+}
+.qqbm-btn--danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--qqbm-danger) 88%, #000);
+}
+.qqbm-btn--ghost {
+  border-color: transparent;
+  color: var(--qqbm-muted);
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+.qqbm-btn--ghost:hover:not(:disabled) {
+  color: inherit;
+  background: var(--qqbm-surface-hover);
+  border-color: transparent;
+}
+.qqbm-btn--icon,
+.qqbm-btn--icon-danger {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-color: transparent;
+  color: var(--qqbm-muted);
+}
+.qqbm-btn--icon:hover:not(:disabled) {
+  color: inherit;
+  background: var(--qqbm-surface-hover);
+  border-color: transparent;
+}
+.qqbm-btn--icon-danger:hover:not(:disabled) {
+  color: var(--qqbm-danger);
+  background: color-mix(in srgb, var(--qqbm-danger) 14%, transparent);
+  border-color: transparent;
+}
+.qqbm-btn--sm { height: 28px; padding: 0 10px; font-size: 12px; }
+
+.qqbm-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  margin-bottom: 14px;
+  font-size: 12.5px;
+  border: 1px solid transparent;
+}
+.qqbm-alert-body {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.qqbm-alert--info {
+  background: var(--qqbm-accent-soft);
+  border-color: var(--qqbm-accent-border);
+  color: var(--qqbm-accent);
+}
+.qqbm-alert--danger {
+  background: color-mix(in srgb, var(--qqbm-danger) 13%, transparent);
+  border-color: color-mix(in srgb, var(--qqbm-danger) 38%, transparent);
+  color: var(--qqbm-danger);
+}
+.qqbm-alert--warning {
+  background: color-mix(in srgb, var(--qqbm-warning) 13%, transparent);
+  border-color: color-mix(in srgb, var(--qqbm-warning) 42%, transparent);
+  color: var(--qqbm-warning);
+}
+
+.qqbm-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 380px;
+  gap: 18px;
+  align-items: start;
+}
+.qqbm-main-col {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.qqbm-panel {
+  border: 1px solid var(--qqbm-border);
+  border-radius: 12px;
+  background: var(--qqbm-surface);
+  overflow: hidden;
+  transition: box-shadow 220ms ease, border-color 220ms ease;
+}
+.qqbm-panel.is-highlighted {
+  border-color: var(--qqbm-accent);
+  box-shadow: 0 0 0 2px var(--qqbm-accent-soft);
+}
+.qqbm-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--qqbm-divider);
+}
+.qqbm-panel-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.qqbm-panel-title {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 0;
+}
+.qqbm-panel-meta {
+  font-size: 12px;
+  color: var(--qqbm-muted);
+}
+
+.qqbm-section-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 14px 16px;
+}
+.qqbm-section-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--qqbm-border-strong);
+  background: transparent;
+  color: var(--qqbm-muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 150ms ease;
+}
+.qqbm-section-pill:hover {
+  border-color: var(--qqbm-accent-border);
+  color: inherit;
+}
+.qqbm-section-pill.is-active {
+  border-color: var(--qqbm-accent-border);
+  background: var(--qqbm-accent-soft);
+  color: inherit;
+}
+.qqbm-section-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 1px solid var(--qqbm-border-strong);
+  color: transparent;
+  transition: all 150ms ease;
+}
+.qqbm-section-pill.is-active .qqbm-section-check {
+  background: var(--qqbm-accent);
+  border-color: var(--qqbm-accent);
+  color: #fff;
+}
+
+.qqbm-btn-list {
+  display: flex;
+  flex-direction: column;
+}
+.qqbm-btn-row {
+  border-bottom: 1px solid var(--qqbm-divider);
+  transition: background-color 150ms ease, opacity 150ms ease, box-shadow 200ms ease;
+}
+.qqbm-btn-row:last-child { border-bottom: none; }
+.qqbm-btn-row.is-disabled .qqbm-row-label,
+.qqbm-btn-row.is-disabled .qqbm-row-cmd { opacity: 0.52; }
+.qqbm-btn-row.is-drag-over {
+  box-shadow: inset 0 2px 0 var(--qqbm-accent);
+  background: var(--qqbm-accent-soft);
+}
+.qqbm-btn-row.is-highlighted {
+  background: var(--qqbm-accent-soft);
+}
+.qqbm-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  cursor: pointer;
+}
+.qqbm-row-head:hover { background: var(--qqbm-surface-inset); }
+.qqbm-row-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.qqbm-drag-grip {
+  display: inline-flex;
+  align-items: center;
+  color: var(--qqbm-muted);
+  opacity: 0.55;
+  cursor: grab;
+  flex-shrink: 0;
+}
+.qqbm-row-head:hover .qqbm-drag-grip { opacity: 0.95; }
+.qqbm-row-index {
+  font-size: 11.5px;
+  color: var(--qqbm-muted);
+  min-width: 18px;
+  flex-shrink: 0;
+}
+.qqbm-row-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.qqbm-row-label {
+  font-weight: 600;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+.qqbm-row-label.is-placeholder {
+  font-weight: 400;
+  font-style: italic;
+  color: var(--qqbm-muted);
+}
+.qqbm-row-cmd {
+  font-size: 11.5px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--qqbm-surface-inset);
+  color: var(--qqbm-muted);
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qqbm-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.qqbm-row-divider {
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: var(--qqbm-divider);
+}
+.qqbm-chevron {
+  transition: transform 160ms ease;
+}
+.qqbm-chevron.is-open { transform: rotate(90deg); }
+
+.qqbm-row-detail {
+  padding: 14px 16px 16px;
+  background: var(--qqbm-surface-inset);
+  border-top: 1px solid var(--qqbm-divider);
+}
+.qqbm-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 14px;
+}
+.qqbm-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.qqbm-field-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.qqbm-field-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--qqbm-muted);
+}
+.qqbm-field-hint {
+  font-size: 11.5px;
+  color: var(--qqbm-muted);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 17px;
+}
+.qqbm-field-hint--ok { color: var(--qqbm-success); }
+.qqbm-field-hint--warn { color: var(--qqbm-warning); }
+
+.qqbm-input,
+.qqbm-select {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--qqbm-border-strong);
+  background: var(--qqbm-surface);
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+.qqbm-input:hover, .qqbm-select:hover { border-color: var(--qqbm-muted); }
+.qqbm-select-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.qqbm-select {
+  appearance: none;
+  padding-right: 28px;
+  cursor: pointer;
+}
+.qqbm-select option {
+  background: var(--el-bg-color-overlay, #232428);
+  color: var(--el-text-color-primary, #f2f3f5);
+}
+.qqbm-select-arrow {
+  position: absolute;
+  right: 9px;
+  pointer-events: none;
+  color: var(--qqbm-muted);
+  display: inline-flex;
+}
+
+.qqbm-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--qqbm-border);
+  background: var(--qqbm-surface);
+  gap: 2px;
+}
+.qqbm-seg--full { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; width: 100%; }
+.qqbm-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--qqbm-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.qqbm-seg-btn:hover:not(.is-active) { color: inherit; }
+.qqbm-seg-btn.is-active {
+  background: color-mix(in srgb, var(--qqbm-accent) 22%, var(--qqbm-surface));
+  color: inherit;
+  box-shadow: inset 0 0 0 1px var(--qqbm-accent-border);
+}
+
+.qqbm-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 32px;
+  height: 18px;
+  padding: 2px;
+  border: none;
+  border-radius: 999px;
+  background: var(--qqbm-border-strong);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 150ms ease;
+}
+.qqbm-switch.is-checked { background: var(--qqbm-accent); }
+.qqbm-switch-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: transform 150ms ease;
+}
+.qqbm-switch.is-checked .qqbm-switch-thumb { transform: translateX(14px); }
+
+.qqbm-perm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  margin-top: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--qqbm-border);
+  background: var(--qqbm-surface);
+}
+.qqbm-perm-label { font-size: 12.5px; font-weight: 500; }
+.qqbm-perm-sub { font-size: 11.5px; color: var(--qqbm-muted); }
+
+.qqbm-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--qqbm-divider);
+}
+.qqbm-search-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 190px;
+  display: flex;
+  align-items: center;
+}
+.qqbm-search-icon {
+  position: absolute;
+  left: 10px;
+  color: var(--qqbm-muted);
+  pointer-events: none;
+  display: inline-flex;
+}
+.qqbm-search-input { padding-left: 30px; padding-right: 28px; }
+.qqbm-search-clear {
+  position: absolute;
+  right: 4px;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--qqbm-muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.qqbm-search-clear:hover { color: inherit; background: var(--qqbm-surface-hover); }
+
+.qqbm-catalog-list {
+  max-height: 340px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.qqbm-catalog-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--qqbm-divider);
+  transition: background-color 140ms ease;
+}
+.qqbm-catalog-row:last-child { border-bottom: none; }
+.qqbm-catalog-row:hover { background: var(--qqbm-surface-inset); }
+.qqbm-catalog-info { min-width: 0; flex: 1; }
+.qqbm-catalog-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.qqbm-catalog-cmd { font-weight: 600; font-size: 12.5px; }
+.qqbm-catalog-desc {
+  font-size: 12px;
+  color: var(--qqbm-muted);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qqbm-empty {
+  padding: 26px 16px;
+  text-align: center;
+  color: var(--qqbm-muted);
+  font-size: 12.5px;
+}
+.qqbm-empty-actions { margin-top: 10px; display: flex; justify-content: center; gap: 8px; }
+
+.qqbm-preview-aside {
+  position: sticky;
+  top: 16px;
+}
+.qqbm-perspective-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--qqbm-divider);
+  background: var(--qqbm-surface-inset);
+}
+.qqbm-preview-body { padding: 14px 16px 16px; }
+.qqbm-qq-card {
+  background: #1c2028;
+  color: #f0f3f7;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  padding: 12px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+.qqbm-qq-banner {
+  height: 56px;
+  border-radius: 8px;
+  margin-bottom: 10px;
+  background: linear-gradient(135deg, #27324d, #442f54);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12px;
+  color: rgba(240, 243, 247, 0.86);
+}
+.qqbm-qq-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: #f4f6fa;
+  margin: 0 0 4px;
+}
+.qqbm-qq-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: #b8c0cc;
+  margin-bottom: 10px;
+}
+.qqbm-qq-quick {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #74b9ff;
+}
+.qqbm-qq-rows { display: flex; flex-direction: column; gap: 7px; }
+.qqbm-qq-row { display: grid; gap: 7px; }
+.qqbm-qq-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 0;
+  height: 34px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(88, 166, 255, 0.4);
+  background: rgba(88, 166, 255, 0.07);
+  color: #76baff;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+.qqbm-qq-btn:hover,
+.qqbm-qq-btn.is-highlighted {
+  background: rgba(88, 166, 255, 0.2);
+  border-color: #76baff;
+}
+.qqbm-qq-btn-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qqbm-qq-btn-tag {
+  font-size: 10px;
+  line-height: 1.4;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(118, 186, 255, 0.16);
+  color: #b3d8ff;
+  flex-shrink: 0;
+}
+.qqbm-qq-empty {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: #9ba3b0;
+  border: 1px dashed rgba(255, 255, 255, 0.16);
+  border-radius: 8px;
+}
+
+.qqbm-capacity {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.qqbm-capacity-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--qqbm-muted);
+}
+.qqbm-pips {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 4px;
+}
+.qqbm-pip {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--qqbm-surface-inset);
+}
+.qqbm-pip.is-used { background: var(--qqbm-accent); }
+.qqbm-pip.is-overflow { background: var(--qqbm-warning); }
+.qqbm-preview-note {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  color: var(--qqbm-muted);
+}
+.qqbm-preview-warn {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--qqbm-warning);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+@media (max-width: 980px) {
+  .qqbm-page { padding: 16px 16px 36px; }
+  .qqbm-workspace { grid-template-columns: 1fr; }
+  .qqbm-main-col { display: contents; }
+  .qqbm-order-sections { order: 1; }
+  .qqbm-order-buttons { order: 2; }
+  .qqbm-preview-aside { position: static; order: 3; }
+  .qqbm-order-catalog { order: 4; }
+}
+@media (max-width: 600px) {
+  .qqbm-form-grid { grid-template-columns: 1fr; }
+  .qqbm-drag-grip { display: none; }
+  .qqbm-select-wrap { width: 100%; }
+  .qqbm-row-head { align-items: flex-start; }
+  .qqbm-row-label { max-width: 150px; }
+  .qqbm-row-cmd { max-width: 150px; }
+}
+`;
+
+function ensureStyles() {
+  if (typeof document === 'undefined') return;
+  let styleEl = document.getElementById(STYLE_ELEMENT_ID);
+  if (!styleEl) {
+    styleEl = document.createElement('style');
+    styleEl.id = STYLE_ELEMENT_ID;
+    document.head.appendChild(styleEl);
+  }
+  if (styleEl.textContent !== CSS_TEXT) styleEl.textContent = CSS_TEXT;
+}
+
+const icon = (name, size = 14) => h('svg', {
+  width: size,
+  height: size,
+  viewBox: '0 0 16 16',
+  fill: 'none',
+  stroke: 'currentColor',
+  'stroke-width': 1.6,
+  'stroke-linecap': 'round',
+  'stroke-linejoin': 'round',
+  'aria-hidden': 'true',
+  style: 'flex-shrink: 0; display: block;',
+}, (ICON_PATHS[name] || []).map(d => h('path', { d })));
+
+const normalizeCommandHead = commandText => {
+  const head = String(commandText || '').trim().split(/\s+/, 1)[0].toLowerCase();
+  return head ? (head.startsWith('/') ? head : '/' + head) : '';
+};
+
+const reasonText = cause => {
+  const detail = String(cause?.message || cause || '').split(/\r?\n/)[0].trim();
+  return REASON_MESSAGES[detail] || detail || '发生未知错误，请重试。';
+};
+
+const actionBtn = (content, onClick, {
+  disabled = false,
+  variant = 'default',
+  size = 'md',
+  title = undefined,
+  ariaLabel = undefined,
+  iconName = undefined,
+} = {}) => h('button', {
+  type: 'button',
+  class: [
+    'qqbm-btn',
+    variant !== 'default' && `qqbm-btn--${variant}`,
+    size === 'sm' && 'qqbm-btn--sm',
+  ],
+  disabled,
+  title,
+  'aria-label': ariaLabel,
+  onClick,
+}, [
+  iconName && icon(iconName, size === 'sm' ? 13 : 14),
+  content,
+].filter(Boolean));
+
+const switchControl = (checked, ariaLabel, onChange) => h('button', {
+  type: 'button',
+  role: 'switch',
+  'aria-checked': checked,
+  'aria-label': ariaLabel,
+  class: ['qqbm-switch', checked && 'is-checked'],
+  onClick: event => {
+    event.stopPropagation();
+    onChange(!checked);
+  },
+}, [h('span', { class: 'qqbm-switch-thumb' })]);
+
+const segmentedControl = (value, options, onChange, { full = false, ariaLabel = undefined } = {}) => h('div', {
+  role: 'radiogroup',
+  'aria-label': ariaLabel,
+  class: ['qqbm-seg', full && 'qqbm-seg--full'],
+}, options.map(([optionValue, label]) => {
+  const active = value === optionValue;
+  return h('button', {
+    key: optionValue,
+    type: 'button',
+    role: 'radio',
+    'aria-checked': active,
+    class: ['qqbm-seg-btn', active && 'is-active'],
+    onClick: () => { if (!active) onChange(optionValue); },
+  }, label);
+}));
+
+const selectControl = (value, options, onChange, ariaLabel) => h('div', { class: 'qqbm-select-wrap' }, [
+  h('select', {
+    value,
+    'aria-label': ariaLabel,
+    class: 'qqbm-select',
+    onChange: event => onChange(event.target.value),
+  }, options.map(([optionValue, text]) => h('option', { key: optionValue, value: optionValue }, text))),
+  h('span', { class: 'qqbm-select-arrow' }, [icon('chevronDown', 13)]),
+]);
+
 const QQButtonMenuPage = {
   setup() {
     const state = ref(null);
@@ -11,76 +963,115 @@ const QQButtonMenuPage = {
     const dirty = ref(false);
     const notice = ref('');
     const error = ref('');
+    const pendingConfirm = ref(null); // 'reset' | 'refresh' | null
     const search = ref('');
     const pluginFilter = ref('all');
-    const previewMode = ref('group-user');
-    let disposed = false;
+    const hideAdded = ref(false);
+    const previewChat = ref('group');
+    const previewRole = ref('user');
+    const expandedUids = ref(new Set());
+    const hoveredUid = ref(null);
+    const highlightedTarget = ref(null); // number (_uid) | 'sections' | null
+    const dragIndex = ref(null);
+    const dragOverIndex = ref(null);
 
-    const reason = cause => {
-      const detail = String(cause?.message || cause || '').split(/\r?\n/)[0].trim();
-      return ({
-        unauthorized: '需要管理员权限，请重新登录控制台后重试。',
-        'not implemented': '菜单配置接口未就绪，请确认 koishi-plugin-qq-button-menu 已启用并刷新页面。',
-        timeout: '控制台请求超时，请检查 Koishi 连接后重试。',
-      })[detail] || detail || '发生未知错误，请重试。';
+    let disposed = false;
+    let nextButtonUid = 0;
+    let requestSeq = 0;
+    let highlightTimer;
+
+    const flashHighlight = (target, selector) => {
+      if (highlightTimer) clearTimeout(highlightTimer);
+      highlightedTarget.value = target;
+      if (typeof document !== 'undefined' && selector) {
+        document.querySelector(selector)?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+      }
+      highlightTimer = setTimeout(() => { highlightedTarget.value = null; }, 1400);
     };
 
     const hydrate = data => {
       state.value = data;
       sections.value = (data.sections || []).map(item => ({ ...item }));
       buttons.value = (data.buttons || []).map(item => ({
+        _uid: ++nextButtonUid,
         command: item.command || '',
         label: item.label || '',
         mode: item.mode || 'auto',
         scope: item.scope || 'both',
         adminOnly: Boolean(item.adminOnly),
         enabled: item.enabled !== false,
-        available: item.available !== false,
-        plugin: item.plugin || '',
-        resolvedDescription: item.resolvedDescription || '',
       }));
+      const existingUids = new Set(buttons.value.map(item => item._uid));
+      expandedUids.value = new Set([...expandedUids.value].filter(uid => existingUids.has(uid)));
       dirty.value = false;
+      pendingConfirm.value = null;
     };
 
-    const refresh = async () => {
-      if (disposed || loading.value) return;
+    const executeRefresh = async () => {
+      if (disposed || loading.value || saving.value) return;
       loading.value = true;
       error.value = '';
+      pendingConfirm.value = null;
+      const seq = ++requestSeq;
       try {
         const data = await send('qq-button-menu/state');
-        if (!disposed) hydrate(data);
+        if (!disposed && seq === requestSeq) hydrate(data);
       } catch (cause) {
-        if (!disposed) error.value = '无法读取菜单配置。' + reason(cause);
+        if (!disposed && seq === requestSeq) error.value = '无法读取菜单配置。' + reasonText(cause);
       } finally {
         loading.value = false;
       }
     };
 
-    onMounted(refresh);
-    onActivated(refresh);
-    onUnmounted(() => { disposed = true; });
+    const requestRefresh = () => {
+      if (dirty.value) {
+        pendingConfirm.value = 'refresh';
+        return;
+      }
+      return executeRefresh();
+    };
+
+    onMounted(() => {
+      ensureStyles();
+      executeRefresh();
+    });
+    onActivated(() => {
+      ensureStyles();
+      if (!dirty.value) executeRefresh();
+    });
+    onUnmounted(() => {
+      disposed = true;
+      if (highlightTimer) clearTimeout(highlightTimer);
+    });
+
+    const discoveredList = computed(() => state.value?.discovered || []);
 
     const discoveredMap = computed(() => {
       const map = new Map();
-      for (const item of state.value?.discovered || []) {
+      for (const item of discoveredList.value) {
         map.set(String(item.command || '').toLowerCase(), item);
       }
       return map;
     });
 
-    const pluginNames = computed(() => [...new Set(
-      (state.value?.discovered || []).map(item => item.plugin || 'koishi'),
-    )].sort());
+    const pluginCounts = computed(() => {
+      const counts = new Map();
+      for (const item of discoveredList.value) {
+        const name = item.plugin || 'koishi';
+        counts.set(name, (counts.get(name) || 0) + 1);
+      }
+      return [...counts.entries()].sort(([a], [b]) => a.localeCompare(b));
+    });
 
     const configuredHeads = computed(() => new Set(
-      buttons.value.map(item => String(item.command || '').trim().split(/\s+/, 1)[0].toLowerCase()).filter(Boolean),
+      buttons.value.map(item => normalizeCommandHead(item.command)).filter(Boolean),
     ));
 
     const filteredDiscovered = computed(() => {
-      const list = state.value?.discovered || [];
       const q = search.value.trim().toLowerCase();
-      return list.filter(item => {
+      return discoveredList.value.filter(item => {
         if (pluginFilter.value !== 'all' && (item.plugin || 'koishi') !== pluginFilter.value) return false;
+        if (hideAdded.value && configuredHeads.value.has(item.command.toLowerCase())) return false;
         if (!q) return true;
         return [item.command, item.plugin, item.description, item.aliasOf]
           .some(field => String(field || '').toLowerCase().includes(q));
@@ -91,358 +1082,667 @@ const QQButtonMenuPage = {
 
     const resolveLiveInfo = commandText => {
       const trimmed = String(commandText || '').trim();
-      const head = trimmed.split(/\s+/, 1)[0].toLowerCase();
-      const hit = discoveredMap.value.get(trimmed.toLowerCase())
-        || discoveredMap.value.get(head)
-        || (head && !head.startsWith('/') ? discoveredMap.value.get('/' + head) : undefined);
+      const head = normalizeCommandHead(trimmed);
+      const hit = discoveredMap.value.get(trimmed.toLowerCase()) || discoveredMap.value.get(head);
       return hit
-        ? { available: true, plugin: hit.plugin || '', description: hit.description || '', defaultLabel: trimmed }
+        ? { available: true, plugin: hit.plugin || 'koishi', description: hit.description || '', defaultLabel: trimmed }
         : { available: false, plugin: '', description: '', defaultLabel: trimmed };
     };
 
-    const addCommand = item => {
-      if (buttons.value.length >= maxButtons.value) {
-        error.value = `最多配置 ${maxButtons.value} 个扩展按钮。`;
-        return;
-      }
-      error.value = '';
-      notice.value = '';
-      buttons.value.push({
-        command: item.command,
-        label: '',
-        mode: 'auto',
-        scope: 'both',
-        adminOnly: false,
-        enabled: true,
-        available: true,
-        plugin: item.plugin || '',
-        resolvedDescription: item.description || '',
-      });
+    const buttonLiveInfos = computed(() => buttons.value.map(item => resolveLiveInfo(item.command)));
+
+    const markDirty = () => {
       dirty.value = true;
+      notice.value = '';
+      pendingConfirm.value = null;
     };
 
-    const addCustomButton = () => {
+    const toggleExpand = uid => {
+      const next = new Set(expandedUids.value);
+      if (next.has(uid)) next.delete(uid);
+      else next.add(uid);
+      expandedUids.value = next;
+    };
+
+    const appendButton = (overrides = {}, { expand = false } = {}) => {
       if (buttons.value.length >= maxButtons.value) {
         error.value = `最多配置 ${maxButtons.value} 个扩展按钮。`;
         return;
       }
       error.value = '';
-      notice.value = '';
+      const uid = ++nextButtonUid;
       buttons.value.push({
+        _uid: uid,
         command: '',
         label: '',
         mode: 'auto',
         scope: 'both',
         adminOnly: false,
         enabled: true,
-        available: false,
-        plugin: '',
-        resolvedDescription: '',
+        ...overrides,
       });
-      dirty.value = true;
+      if (expand) {
+        const next = new Set(expandedUids.value);
+        next.add(uid);
+        expandedUids.value = next;
+        if (typeof document !== 'undefined') {
+          setTimeout(() => {
+            document.querySelector(`[data-btn-cmd="${uid}"]`)?.focus?.();
+          }, 0);
+        }
+      }
+      markDirty();
     };
 
-    const moveButton = (index, delta) => {
-      const target = index + delta;
-      if (target < 0 || target >= buttons.value.length) return;
+    const reorderButton = (fromIndex, toIndex) => {
+      if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0
+        || fromIndex >= buttons.value.length || toIndex >= buttons.value.length) return;
       const next = buttons.value.slice();
-      const [item] = next.splice(index, 1);
-      next.splice(target, 0, item);
+      const [item] = next.splice(fromIndex, 1);
+      next.splice(toIndex, 0, item);
       buttons.value = next;
-      dirty.value = true;
+      markDirty();
     };
 
     const removeButton = index => {
+      const removed = buttons.value[index];
       buttons.value = buttons.value.filter((_, idx) => idx !== index);
-      dirty.value = true;
+      if (removed && expandedUids.value.has(removed._uid)) {
+        const next = new Set(expandedUids.value);
+        next.delete(removed._uid);
+        expandedUids.value = next;
+      }
+      markDirty();
     };
 
     const setAllSections = enabled => {
       sections.value = sections.value.map(item => ({ ...item, enabled }));
-      dirty.value = true;
+      markDirty();
     };
 
-    const save = async () => {
-      if (disposed || saving.value) return;
+    const runMutation = async (action, failPrefix, successMessage) => {
+      if (disposed || saving.value || loading.value) return;
       saving.value = true;
       error.value = '';
       notice.value = '';
+      pendingConfirm.value = null;
+      const seq = ++requestSeq;
       try {
-        const payload = {
-          sections: sections.value.length ? sections.value.filter(item => item.enabled).map(item => item.id) : null,
-          buttons: buttons.value.map(item => ({
-            command: item.command,
-            label: item.label,
-            mode: item.mode,
-            scope: item.scope,
-            adminOnly: item.adminOnly,
-            enabled: item.enabled,
-          })),
-        };
-        const updated = await send('qq-button-menu/save', payload);
-        if (!disposed) {
+        const updated = await action();
+        if (!disposed && seq === requestSeq) {
           hydrate(updated);
-          notice.value = '已保存并立即生效，下次在 QQ 中打开菜单即可看到最新按钮布局。';
+          notice.value = successMessage;
         }
       } catch (cause) {
-        if (!disposed) error.value = '保存失败：' + reason(cause);
+        if (!disposed && seq === requestSeq) error.value = failPrefix + reasonText(cause);
       } finally {
         saving.value = false;
       }
     };
 
-    const reset = async () => {
-      if (disposed || saving.value) return;
-      saving.value = true;
-      error.value = '';
-      notice.value = '';
-      try {
-        const updated = await send('qq-button-menu/reset');
-        if (!disposed) {
-          hydrate(updated);
-          notice.value = '已恢复跟随插件配置（koishi.yml）。';
-        }
-      } catch (cause) {
-        if (!disposed) error.value = '恢复失败：' + reason(cause);
-      } finally {
-        saving.value = false;
+    const save = () => runMutation(
+      () => send('qq-button-menu/save', {
+        ...(sections.value.length ? { sections: sections.value.filter(item => item.enabled).map(item => item.id) } : {}),
+        buttons: buttons.value.map(({ command, label, mode, scope, adminOnly, enabled }) => ({
+          command, label, mode, scope, adminOnly, enabled,
+        })),
+      }),
+      '保存失败：',
+      '已保存并立即生效，下次在 QQ 打开菜单即可看到最新布局。',
+    );
+
+    const requestReset = () => {
+      if (!state.value?.overridden && dirty.value) {
+        hydrate(state.value);
+        notice.value = '已放弃未保存的本地修改。';
+        return;
+      }
+      if (state.value?.overridden) {
+        pendingConfirm.value = 'reset';
       }
     };
+
+    const executeReset = () => runMutation(
+      () => send('qq-button-menu/reset'),
+      '恢复失败：',
+      '已恢复跟随插件配置（koishi.yml）。',
+    );
 
     const preview = computed(() => {
-      const isDirect = previewMode.value.startsWith('direct-');
-      const isAdmin = previewMode.value.endsWith('-admin');
+      const maxRows = state.value?.limits?.maxRows || 5;
+      const maxPerRow = state.value?.limits?.maxPerRow || 5;
+      const isDirect = previewChat.value === 'direct';
+      const isAdmin = previewRole.value === 'admin';
       const visibleSections = sections.value.filter(item => item.enabled);
       const rows = [];
-      for (let i = 0; i < visibleSections.length; i += 3) {
+      for (let i = 0; i < visibleSections.length && rows.length < maxRows; i += 3) {
         rows.push({
           kind: 'section',
           buttons: visibleSections.slice(i, i + 3).map(item => ({
+            id: item.id,
             label: item.label,
             tag: isDirect ? '直发' : '回调',
           })),
         });
       }
+
       const eligible = [];
-      for (const item of buttons.value) {
-        if (!item.enabled) continue;
-        if (item.scope === 'direct' && !isDirect) continue;
-        if (item.scope === 'group' && isDirect) continue;
-        if (item.adminOnly && !isAdmin) continue;
+      const hiddenReasons = { disabled: 0, scope: 0, admin: 0, empty: 0, unavailable: 0 };
+      buttons.value.forEach((item, index) => {
+        if (!item.enabled) { hiddenReasons.disabled++; return; }
+        if ((item.scope === 'direct' && !isDirect) || (item.scope === 'group' && isDirect)) {
+          hiddenReasons.scope++;
+          return;
+        }
+        if (item.adminOnly && !isAdmin) { hiddenReasons.admin++; return; }
         const cmd = String(item.command || '').trim();
-        if (!cmd) continue;
-        const info = resolveLiveInfo(cmd);
-        if (!info.available) continue;
-        const label = String(item.label || '').trim() || info.defaultLabel || cmd;
+        if (!cmd) { hiddenReasons.empty++; return; }
+        const info = buttonLiveInfos.value[index];
+        if (!info?.available) { hiddenReasons.unavailable++; return; }
+        const label = (String(item.label || '').trim() || info.defaultLabel || cmd).slice(0, MAX_LABEL_LENGTH);
         const tag = item.mode === 'input' ? '预填' : isDirect ? '直发' : '回调';
-        eligible.push({ label, tag, command: cmd });
-      }
-      const remainingRows = Math.max(0, 5 - rows.length);
-      const maxSlots = remainingRows * 5;
-      const truncated = eligible.length > maxSlots;
+        eligible.push({ uid: item._uid, label, tag, command: cmd });
+      });
+
+      const remainingRows = Math.max(0, maxRows - rows.length);
+      const maxSlots = remainingRows * maxPerRow;
+      const overflowCount = Math.max(0, visibleSections.length - maxRows * 3) + Math.max(0, eligible.length - maxSlots);
       const visibleActions = remainingRows > 0 ? eligible.slice(0, maxSlots) : [];
       const perRow = visibleActions.length <= remainingRows
         ? 1
-        : Math.min(5, Math.ceil(visibleActions.length / remainingRows));
+        : Math.min(maxPerRow, Math.ceil(visibleActions.length / remainingRows));
       for (let i = 0; i < visibleActions.length; i += perRow) {
         rows.push({ kind: 'action', buttons: visibleActions.slice(i, i + perRow) });
       }
       const totalButtons = rows.reduce((sum, row) => sum + row.buttons.length, 0);
+      const hiddenSummary = [
+        hiddenReasons.disabled && `${hiddenReasons.disabled} 个已停用`,
+        hiddenReasons.scope && `${hiddenReasons.scope} 个限${isDirect ? '群聊' : '私聊'}`,
+        hiddenReasons.admin && `${hiddenReasons.admin} 个仅管理员`,
+        hiddenReasons.empty && `${hiddenReasons.empty} 个未填命令`,
+        hiddenReasons.unavailable && `${hiddenReasons.unavailable} 个命令未加载`,
+      ].filter(Boolean);
+
       return {
-        isDirect,
-        roleLabel: isAdmin ? '管理员' : '普通用户',
         rows,
+        maxRows,
+        maxTotalButtons: maxRows * maxPerRow,
         totalRows: rows.length,
         totalButtons,
-        truncated,
-        overflowCount: Math.max(0, eligible.length - maxSlots),
+        truncated: overflowCount > 0,
+        overflowCount,
+        hiddenCount: Object.values(hiddenReasons).reduce((a, b) => a + b, 0),
+        hiddenSummary,
       };
     });
 
-    const btn = (text, onClick, { disabled = false, primary = false, danger = false, small = false } = {}) => h('button', {
-      type: 'button',
-      class: ['el-button', primary && 'el-button--primary', danger && 'el-button--danger', small && 'el-button--small'],
-      disabled,
-      onClick,
-      style: (primary || danger) ? 'font: inherit; color: #fff;' : 'font: inherit;',
-    }, text);
+    const busy = () => loading.value || saving.value;
 
-    const cardStyle = 'padding: 18px 20px; border: 1px solid var(--k-color-divider, rgba(128,128,128,.25)); border-radius: 10px; background: var(--k-card-bg, rgba(128,128,128,.04)); margin-bottom: 18px;';
-    const inputStyle = 'width: 100%; box-sizing: border-box; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--k-color-divider, rgba(128,128,128,.35)); background: transparent; color: inherit; font: inherit;';
+    const renderSectionCard = () => {
+      if (!sections.value.length) return null;
+      const enabledCount = sections.value.filter(item => item.enabled).length;
+      return h('section', {
+        'data-section-panel': 'true',
+        class: ['qqbm-panel qqbm-order-sections', highlightedTarget.value === 'sections' && 'is-highlighted'],
+      }, [
+        h('div', { class: 'qqbm-panel-head' }, [
+          h('div', { class: 'qqbm-panel-title-wrap' }, [
+            h('h2', { class: 'qqbm-panel-title' }, '帮助分类'),
+            h('span', { class: 'qqbm-panel-meta qqbm-num' }, `${enabledCount} / ${sections.value.length} 已启用`),
+          ]),
+          h('div', { style: 'display: flex; gap: 4px;' }, [
+            actionBtn('全选', () => setAllSections(true), { variant: 'ghost', size: 'sm', disabled: enabledCount === sections.value.length }),
+            actionBtn('全隐藏', () => setAllSections(false), { variant: 'ghost', size: 'sm', disabled: enabledCount === 0 }),
+          ]),
+        ]),
+        h('div', { class: 'qqbm-section-pills' }, sections.value.map(item => h('button', {
+          key: item.id,
+          type: 'button',
+          'aria-pressed': item.enabled,
+          class: ['qqbm-section-pill', item.enabled && 'is-active'],
+          onClick: () => { item.enabled = !item.enabled; markDirty(); },
+        }, [
+          h('span', { class: 'qqbm-section-check' }, [icon('check', 10)]),
+          h('span', item.label),
+        ]))),
+      ]);
+    };
+
+    const renderButtonItem = (item, index) => {
+      const live = buttonLiveInfos.value[index];
+      const expanded = expandedUids.value.has(item._uid);
+      const customLabel = String(item.label || '').trim();
+      const cmdText = String(item.command || '').trim();
+      const displayTitle = customLabel || live.defaultLabel || '未设置触发命令';
+      const showSubCmd = Boolean(cmdText && customLabel && customLabel !== cmdText);
+      const isMissingCmd = Boolean(cmdText && !live.available);
+
+      return h('div', {
+        key: item._uid,
+        'data-btn-uid': item._uid,
+        class: [
+          'qqbm-btn-row',
+          !item.enabled && 'is-disabled',
+          dragOverIndex.value === index && 'is-drag-over',
+          highlightedTarget.value === item._uid && 'is-highlighted',
+        ],
+        onMouseenter: () => { hoveredUid.value = item._uid; },
+        onMouseleave: () => { if (hoveredUid.value === item._uid) hoveredUid.value = null; },
+        onDragover: event => {
+          if (dragIndex.value === null) return;
+          event.preventDefault();
+          dragOverIndex.value = index;
+        },
+        onDrop: event => {
+          if (dragIndex.value === null) return;
+          event.preventDefault();
+          reorderButton(dragIndex.value, index);
+          dragIndex.value = null;
+          dragOverIndex.value = null;
+        },
+      }, [
+        h('div', {
+          class: 'qqbm-row-head',
+          draggable: true,
+          onClick: () => toggleExpand(item._uid),
+          onDragstart: event => {
+            dragIndex.value = index;
+            if (event.dataTransfer) {
+              event.dataTransfer.effectAllowed = 'move';
+              event.dataTransfer.setData('text/plain', String(index));
+            }
+          },
+          onDragend: () => { dragIndex.value = null; dragOverIndex.value = null; },
+        }, [
+          h('div', { class: 'qqbm-row-left' }, [
+            h('span', { class: 'qqbm-drag-grip', title: '拖拽调整顺序' }, [icon('grip', 13)]),
+            h('span', { class: 'qqbm-row-index qqbm-num' }, `#${index + 1}`),
+            h('div', { class: 'qqbm-row-main' }, [
+              h('span', {
+                class: ['qqbm-row-label', (!customLabel && !cmdText) && 'is-placeholder', !customLabel && cmdText && 'qqbm-mono'],
+              }, displayTitle),
+              showSubCmd && h('code', { class: 'qqbm-row-cmd qqbm-mono' }, cmdText),
+              isMissingCmd && h('span', {
+                class: 'qqbm-pill qqbm-pill--warning',
+                title: '该命令未在当前 Koishi 实例加载，发送菜单时会自动隐藏',
+              }, [icon('warning', 11), '未加载']),
+              !item.enabled && h('span', { class: 'qqbm-pill' }, '已停用'),
+              item.adminOnly && h('span', { class: 'qqbm-pill qqbm-pill--accent' }, '仅管理'),
+              item.scope !== 'both' && h('span', { class: 'qqbm-pill' }, SCOPE_LABELS[item.scope]),
+              item.mode !== 'auto' && h('span', { class: 'qqbm-pill' }, MODE_LABELS[item.mode]),
+            ]),
+          ]),
+          h('div', { class: 'qqbm-row-actions', onClick: event => event.stopPropagation() }, [
+            switchControl(item.enabled, `启用按钮 ${index + 1}`, value => {
+              item.enabled = value;
+              markDirty();
+            }),
+            h('span', { class: 'qqbm-row-divider', 'aria-hidden': 'true' }),
+            actionBtn(null, () => reorderButton(index, index - 1), {
+              variant: 'icon',
+              size: 'sm',
+              disabled: index === 0,
+              title: '上移',
+              ariaLabel: `上移按钮 ${index + 1}`,
+              iconName: 'arrowUp',
+            }),
+            actionBtn(null, () => reorderButton(index, index + 1), {
+              variant: 'icon',
+              size: 'sm',
+              disabled: index === buttons.value.length - 1,
+              title: '下移',
+              ariaLabel: `下移按钮 ${index + 1}`,
+              iconName: 'arrowDown',
+            }),
+            h('span', { class: 'qqbm-row-divider', 'aria-hidden': 'true' }),
+            h('button', {
+              type: 'button',
+              class: 'qqbm-btn qqbm-btn--icon qqbm-btn--sm',
+              'aria-expanded': expanded,
+              'aria-label': expanded ? `收起按钮 ${index + 1}` : `编辑按钮 ${index + 1}`,
+              title: expanded ? '收起' : '展开编辑',
+              onClick: () => toggleExpand(item._uid),
+            }, [h('span', { class: ['qqbm-chevron', expanded && 'is-open'], style: 'display: inline-flex;' }, [icon('chevronRight', 14)])]),
+            actionBtn(null, () => removeButton(index), {
+              variant: 'icon-danger',
+              size: 'sm',
+              title: '删除按钮',
+              ariaLabel: `删除按钮 ${index + 1}`,
+              iconName: 'trash',
+            }),
+          ]),
+        ]),
+        expanded && h('div', { class: 'qqbm-row-detail' }, [
+          h('div', { class: 'qqbm-form-grid' }, [
+            h('label', { class: 'qqbm-field' }, [
+              h('span', { class: 'qqbm-field-label' }, '触发命令（可带参数）'),
+              h('input', {
+                type: 'text',
+                list: DATALIST_ID,
+                'data-btn-cmd': item._uid,
+                value: item.command,
+                maxlength: MAX_COMMAND_LENGTH,
+                placeholder: '如 /anime 或 /coser',
+                class: 'qqbm-input qqbm-mono',
+                onInput: event => { item.command = event.target.value; markDirty(); },
+              }),
+              h('span', {
+                class: [
+                  'qqbm-field-hint',
+                  cmdText && (live.available ? 'qqbm-field-hint--ok' : 'qqbm-field-hint--warn'),
+                ],
+              }, !cmdText
+                ? '可输入或从下方目录添加命令'
+                : live.available
+                  ? `可用 · ${live.plugin}${live.description ? ' · ' + live.description : ''}`
+                  : '当前实例未加载此命令，运行时将自动隐藏'),
+            ]),
+            h('label', { class: 'qqbm-field' }, [
+              h('div', { class: 'qqbm-field-head' }, [
+                h('span', { class: 'qqbm-field-label' }, '按钮显示文字'),
+                customLabel.length > 20 && h('span', { class: 'qqbm-field-hint qqbm-num' }, `${customLabel.length}/${MAX_LABEL_LENGTH}`),
+              ]),
+              h('input', {
+                type: 'text',
+                value: item.label,
+                maxlength: MAX_LABEL_LENGTH,
+                placeholder: live.defaultLabel ? `留空则显示 ${live.defaultLabel}` : '留空跟随命令名',
+                class: 'qqbm-input',
+                onInput: event => { item.label = event.target.value; markDirty(); },
+              }),
+            ]),
+            h('div', { class: 'qqbm-field' }, [
+              h('span', { class: 'qqbm-field-label' }, '点击行为'),
+              segmentedControl(
+                item.mode,
+                MODE_OPTIONS.map(([v, label]) => [v, label]),
+                value => { item.mode = value; markDirty(); },
+                { full: true, ariaLabel: '点击行为' },
+              ),
+              h('span', { class: 'qqbm-field-hint' }, MODE_HINTS[item.mode]),
+            ]),
+            h('div', { class: 'qqbm-field' }, [
+              h('span', { class: 'qqbm-field-label' }, '显示范围'),
+              segmentedControl(
+                item.scope,
+                SCOPE_OPTIONS,
+                value => { item.scope = value; markDirty(); },
+                { full: true, ariaLabel: '显示范围' },
+              ),
+            ]),
+          ]),
+          h('div', { class: 'qqbm-perm-row' }, [
+            h('div', [
+              h('div', { class: 'qqbm-perm-label' }, '仅管理员可见与执行'),
+              h('div', { class: 'qqbm-perm-sub' }, '开启后仅 adminUsers 名单内的账号能看到并触发此按钮'),
+            ]),
+            switchControl(item.adminOnly, '仅管理员可见与执行', value => {
+              item.adminOnly = value;
+              markDirty();
+            }),
+          ]),
+        ]),
+      ]);
+    };
+
+    const renderButtonsCard = () => h('section', { class: 'qqbm-panel qqbm-order-buttons' }, [
+      h('div', { class: 'qqbm-panel-head' }, [
+        h('div', { class: 'qqbm-panel-title-wrap' }, [
+          h('h2', { class: 'qqbm-panel-title' }, '扩展按钮'),
+          h('span', { class: 'qqbm-pill qqbm-num' }, `${buttons.value.length} / ${maxButtons.value}`),
+        ]),
+        actionBtn('手动新增', () => appendButton({}, { expand: true }), {
+          variant: 'soft',
+          size: 'sm',
+          iconName: 'plus',
+          disabled: buttons.value.length >= maxButtons.value,
+        }),
+      ]),
+      !buttons.value.length
+        ? h('div', { class: 'qqbm-empty' }, [
+          h('div', '暂未配置扩展按钮，可从下方命令目录一键添加或手动创建。'),
+          h('div', { class: 'qqbm-empty-actions' }, [
+            actionBtn('手动新增按钮', () => appendButton({}, { expand: true }), { variant: 'soft', size: 'sm', iconName: 'plus' }),
+          ]),
+        ])
+        : h('div', { class: 'qqbm-btn-list' }, buttons.value.map(renderButtonItem)),
+    ]);
+
+    const renderDiscoveredCard = () => {
+      const total = discoveredList.value.length;
+      const shown = filteredDiscovered.value.length;
+      const hasFilter = Boolean(search.value.trim() || pluginFilter.value !== 'all' || hideAdded.value);
+      return h('section', { class: 'qqbm-panel qqbm-order-catalog' }, [
+        h('div', { class: 'qqbm-panel-head' }, [
+          h('div', { class: 'qqbm-panel-title-wrap' }, [
+            h('h2', { class: 'qqbm-panel-title' }, '可用命令目录'),
+            h('span', { class: 'qqbm-pill qqbm-num' }, hasFilter ? `${shown} / ${total}` : `${total}`),
+          ]),
+          h('button', {
+            type: 'button',
+            'aria-pressed': hideAdded.value,
+            class: ['qqbm-section-pill', hideAdded.value && 'is-active'],
+            style: 'height: 26px; padding: 0 10px; font-size: 12px;',
+            onClick: () => { hideAdded.value = !hideAdded.value; },
+          }, [
+            h('span', { class: 'qqbm-section-check' }, [icon('check', 10)]),
+            '隐藏已添加',
+          ]),
+        ]),
+        h('div', { class: 'qqbm-filter-bar' }, [
+          h('div', { class: 'qqbm-search-wrap' }, [
+            h('span', { class: 'qqbm-search-icon' }, [icon('search', 14)]),
+            h('input', {
+              type: 'search',
+              value: search.value,
+              'aria-label': '搜索可用命令',
+              placeholder: '搜索命令、别名、插件或说明',
+              class: 'qqbm-input qqbm-search-input',
+              onInput: event => { search.value = event.target.value; },
+            }),
+            search.value && h('button', {
+              type: 'button',
+              class: 'qqbm-search-clear',
+              'aria-label': '清空搜索',
+              onClick: () => { search.value = ''; },
+            }, [icon('close', 12)]),
+          ]),
+          selectControl(
+            pluginFilter.value,
+            [['all', `全部插件 (${total})`], ...pluginCounts.value.map(([name, count]) => [name, `${name} (${count})`])],
+            value => { pluginFilter.value = value; },
+            '按插件筛选',
+          ),
+        ]),
+        !shown
+          ? h('div', { class: 'qqbm-empty' }, [
+            h('div', hasFilter ? '没有符合筛选条件的命令。' : '当前 Koishi 实例暂未发现可用命令。'),
+            h('div', { class: 'qqbm-empty-actions' }, [
+              hasFilter
+                ? actionBtn('清空筛选', () => { search.value = ''; pluginFilter.value = 'all'; hideAdded.value = false; }, { size: 'sm' })
+                : actionBtn('刷新命令', requestRefresh, { size: 'sm', iconName: 'refresh' }),
+            ]),
+          ])
+          : h('div', { class: 'qqbm-catalog-list' }, filteredDiscovered.value.map(item => {
+            const added = configuredHeads.value.has(item.command.toLowerCase());
+            return h('div', { key: item.command, class: 'qqbm-catalog-row' }, [
+              h('div', { class: 'qqbm-catalog-info' }, [
+                h('div', { class: 'qqbm-catalog-top' }, [
+                  h('code', { class: 'qqbm-catalog-cmd qqbm-mono' }, item.command),
+                  h('span', { class: 'qqbm-pill' }, item.plugin || 'koishi'),
+                  added && h('span', { class: 'qqbm-pill qqbm-pill--success' }, [icon('check', 10), '已在菜单']),
+                ]),
+                item.description && h('div', { class: 'qqbm-catalog-desc', title: item.description }, item.description),
+              ]),
+              actionBtn(added ? '再加一条' : '加入菜单', () => appendButton({ command: item.command }), {
+                variant: added ? 'default' : 'soft',
+                size: 'sm',
+                iconName: 'plus',
+                disabled: buttons.value.length >= maxButtons.value,
+              }),
+            ]);
+          })),
+      ]);
+    };
+
+    const renderPreviewAside = () => {
+      const sublineItems = [
+        state.value.subtitle && h('span', state.value.subtitle),
+        state.value.quickCommand && h('span', { class: 'qqbm-qq-quick' }, [
+          icon('link', 12),
+          state.value.quickLabel || state.value.quickCommand,
+        ]),
+      ].filter(Boolean);
+
+      return h('aside', { class: 'qqbm-panel qqbm-preview-aside' }, [
+        h('div', { class: 'qqbm-panel-head' }, [
+          h('h2', { class: 'qqbm-panel-title' }, '实时预览'),
+          h('span', { class: 'qqbm-panel-meta' }, '点击按钮可定位编辑'),
+        ]),
+        h('div', { class: 'qqbm-perspective-bar' }, [
+          segmentedControl(previewChat.value, CHAT_PERSPECTIVES, value => { previewChat.value = value; }, { ariaLabel: '预览会话类型' }),
+          segmentedControl(previewRole.value, ROLE_PERSPECTIVES, value => { previewRole.value = value; }, { ariaLabel: '预览用户身份' }),
+        ]),
+        h('div', { class: 'qqbm-preview-body' }, [
+          h('div', { class: 'qqbm-qq-card' }, [
+            state.value.hasBanner && h('div', { class: 'qqbm-qq-banner' }, [
+              icon('image', 15),
+              h('span', '自定义顶部横幅已配置'),
+            ]),
+            h('div', { class: 'qqbm-qq-title' }, state.value.title),
+            sublineItems.length > 0 && h('div', { class: 'qqbm-qq-sub' }, sublineItems),
+            !preview.value.rows.length
+              ? h('div', { class: 'qqbm-qq-empty' }, '当前视角下暂无可展示的按钮')
+              : h('div', { class: 'qqbm-qq-rows' }, preview.value.rows.map((row, rowIndex) =>
+                h('div', {
+                  key: rowIndex,
+                  class: 'qqbm-qq-row',
+                  style: `grid-template-columns: repeat(${row.buttons.length}, minmax(0, 1fr));`,
+                }, row.buttons.map((buttonItem, buttonIndex) => {
+                  const isHighlighted = row.kind === 'action'
+                    ? hoveredUid.value === buttonItem.uid || highlightedTarget.value === buttonItem.uid
+                    : highlightedTarget.value === 'sections';
+                  return h('button', {
+                    key: buttonIndex,
+                    type: 'button',
+                    class: ['qqbm-qq-btn', isHighlighted && 'is-highlighted'],
+                    title: row.kind === 'action'
+                      ? `${buttonItem.command} · 点击定位到配置项`
+                      : '帮助分类 · 点击定位到分类设置',
+                    onClick: () => {
+                      if (row.kind === 'action' && buttonItem.uid != null) {
+                        const next = new Set(expandedUids.value);
+                        next.add(buttonItem.uid);
+                        expandedUids.value = next;
+                        flashHighlight(buttonItem.uid, `[data-btn-uid="${buttonItem.uid}"]`);
+                      } else if (row.kind === 'section') {
+                        flashHighlight('sections', '[data-section-panel="true"]');
+                      }
+                    },
+                  }, [
+                    h('span', { class: 'qqbm-qq-btn-label' }, buttonItem.label),
+                    h('span', { class: 'qqbm-qq-btn-tag' }, buttonItem.tag),
+                  ]);
+                })))),
+          ]),
+          h('div', { class: 'qqbm-capacity' }, [
+            h('div', { class: 'qqbm-capacity-top qqbm-num' }, [
+              h('span', `键盘占用：${preview.value.totalRows} / ${preview.value.maxRows} 行`),
+              h('span', `${preview.value.totalButtons} / ${preview.value.maxTotalButtons} 按钮`),
+            ]),
+            h('div', { class: 'qqbm-pips', 'aria-hidden': 'true' },
+              Array.from({ length: preview.value.maxRows }, (_, i) => h('span', {
+                key: i,
+                class: [
+                  'qqbm-pip',
+                  i < preview.value.totalRows && (preview.value.truncated && i === preview.value.maxRows - 1 ? 'is-overflow' : 'is-used'),
+                ],
+              }))),
+            preview.value.hiddenCount > 0 && h('p', { class: 'qqbm-preview-note' },
+              `当前视角另有 ${preview.value.hiddenCount} 个按钮未展示（${preview.value.hiddenSummary.join('、')}）`),
+            preview.value.truncated && h('p', { role: 'alert', class: 'qqbm-preview-warn' }, [
+              icon('warning', 13),
+              `超出 ${preview.value.maxRows} 行上限，末尾 ${preview.value.overflowCount} 个按钮将被截断`,
+            ]),
+          ]),
+        ]),
+      ]);
+    };
+
+    const renderConfirmBar = () => {
+      if (!pendingConfirm.value) return null;
+      const isReset = pendingConfirm.value === 'reset';
+      return h('div', { role: 'alert', class: 'qqbm-alert qqbm-alert--warning' }, [
+        h('div', { class: 'qqbm-alert-body' }, [
+          icon('warning', 15),
+          h('span', isReset
+            ? '确认恢复为插件配置（koishi.yml）？当前控制台保存的菜单配置将被清除。'
+            : '当前有未保存的编辑内容，重新加载将丢失这些更改。'),
+        ]),
+        h('div', { style: 'display: flex; gap: 6px;' }, [
+          actionBtn(isReset ? '确认恢复' : '确认刷新', isReset ? executeReset : executeRefresh, {
+            variant: 'danger',
+            size: 'sm',
+            disabled: busy(),
+          }),
+          actionBtn('取消', () => { pendingConfirm.value = null; }, { size: 'sm' }),
+        ]),
+      ]);
+    };
 
     return () => h(resolveComponent('k-layout'), {}, {
       default: () => h(resolveComponent('el-scrollbar'), { height: '100%', always: true }, {
-        default: () => h('main', { style: 'max-width: 1160px; padding: 24px 28px 40px; margin: 0 auto; line-height: 1.6;' }, [
-          h('header', { style: 'display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 18px;' }, [
+        default: () => h('main', { class: 'qqbm-page' }, [
+          h('datalist', { id: DATALIST_ID }, discoveredList.value.map(item =>
+            h('option', { key: item.command, value: item.command }, item.description || item.plugin || ''))),
+          h('header', { class: 'qqbm-header' }, [
             h('div', [
-              h('h1', { style: 'font-size: 24px; margin: 0 0 4px;' }, 'QQ 消息按钮菜单'),
-              h('p', { style: 'margin: 0; font-size: 13px; opacity: .78;' },
-                '自定义 QQ 官方机器人卡片的分组与扩展按钮，自动发现当前 Koishi 实例中所有已安装插件命令（如 /anime、/coser、/lm.models）。'),
+              h('div', { class: 'qqbm-title-row' }, [
+                h('h1', { class: 'qqbm-title' }, 'QQ 消息按钮菜单'),
+                state.value && h('span', {
+                  class: ['qqbm-pill', state.value.overridden && 'qqbm-pill--accent'],
+                }, state.value.overridden ? '控制台托管' : '跟随 koishi.yml'),
+                dirty.value && h('span', { class: 'qqbm-pill qqbm-pill--warning' }, [
+                  h('span', { class: 'qqbm-dot' }),
+                  '未保存',
+                ]),
+              ]),
+              state.value && h('p', { class: 'qqbm-subtitle' },
+                `已自动发现 ${state.value.discovered.length} 个可用命令 · 保存后立即生效`),
             ]),
-            h('div', { style: 'display: flex; flex-wrap: wrap; gap: 8px; align-items: center;' }, [
-              btn(loading.value ? '刷新中…' : '刷新已装命令', refresh, { disabled: loading.value || saving.value }),
-              btn('恢复跟随插件配置', reset, { disabled: saving.value || !state.value?.overridden }),
-              btn(saving.value ? '保存中…' : dirty.value ? '保存并立即生效 *' : '保存并立即生效', save, { primary: true, disabled: saving.value || !state.value }),
+            h('div', { class: 'qqbm-actions' }, [
+              actionBtn(loading.value ? '刷新中…' : '刷新命令', requestRefresh, {
+                disabled: busy(),
+                iconName: 'refresh',
+              }),
+              actionBtn(
+                !state.value?.overridden && dirty.value ? '放弃修改' : '恢复默认',
+                requestReset,
+                { disabled: busy() || (!state.value?.overridden && !dirty.value) },
+              ),
+              actionBtn(saving.value ? '保存中…' : '保存更改', save, {
+                variant: dirty.value ? 'primary' : 'default',
+                disabled: busy() || !state.value,
+                iconName: 'check',
+              }),
             ]),
           ]),
-          state.value && h('p', { role: 'status', style: 'font-size: 13px; opacity: .82; margin: 0 0 14px;' },
-            `当前配置来源：${state.value.overridden ? '控制台已保存（实时生效）' : '跟随插件配置（koishi.yml）'} · 已发现 ${state.value.discovered.length} 个可用命令`),
-          notice.value && h('p', { role: 'status', style: 'padding: 10px 14px; border-radius: 8px; background: rgba(64,158,255,.12); color: var(--el-color-primary, #409eff); margin: 0 0 14px;' }, notice.value),
-          error.value && h('p', { role: 'alert', style: 'padding: 10px 14px; border-radius: 8px; background: rgba(245,108,108,.12); color: var(--el-color-danger, #f56c6c); margin: 0 0 14px;' }, error.value),
-          state.value && h('div', { style: 'display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 20px; align-items: start;' }, [
-            h('div', [
-              sections.value.length > 0 && h('section', { style: cardStyle }, [
-                h('div', { style: 'display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px;' }, [
-                  h('h2', { style: 'font-size: 16px; margin: 0;' }, '1. 插件注册的帮助分类'),
-                  h('div', { style: 'display: flex; gap: 6px;' }, [
-                    btn('全选', () => setAllSections(true), { small: true }),
-                    btn('全隐藏', () => setAllSections(false), { small: true }),
-                  ]),
-                ]),
-                h('div', { style: 'display: flex; flex-wrap: wrap; gap: 10px;' }, sections.value.map(item =>
-                  h('label', {
-                    key: item.id,
-                    style: `display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 8px; cursor: pointer; border: 1px solid ${item.enabled ? 'var(--el-color-primary, #409eff)' : 'var(--k-color-divider, rgba(128,128,128,.35))'};`,
-                  }, [
-                    h('input', {
-                      type: 'checkbox',
-                      checked: item.enabled,
-                      onChange: event => { item.enabled = event.target.checked; dirty.value = true; },
-                    }),
-                    h('span', item.label),
-                  ]))),
-              ]),
-              h('section', { style: cardStyle }, [
-                h('div', { style: 'display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px;' }, [
-                  h('h2', { style: 'font-size: 16px; margin: 0;' }, `已配置的扩展按钮（${buttons.value.length} / ${maxButtons.value}）`),
-                  btn('+ 手动新增按钮', addCustomButton, { small: true, disabled: buttons.value.length >= maxButtons.value }),
-                ]),
-                !buttons.value.length
-                  ? h('p', { style: 'margin: 8px 0 0; font-size: 13px; opacity: .72;' }, '暂未配置扩展按钮。可从下方「已安装命令目录」一键添加。')
-                  : h('div', { style: 'display: flex; flex-direction: column; gap: 12px;' }, buttons.value.map((item, index) => {
-                    const live = resolveLiveInfo(item.command);
-                    return h('div', {
-                      key: index,
-                      style: 'padding: 12px 14px; border-radius: 8px; border: 1px solid var(--k-color-divider, rgba(128,128,128,.3));',
-                    }, [
-                      h('div', { style: 'display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px;' }, [
-                        h('div', { style: 'display: flex; flex-wrap: wrap; align-items: center; gap: 8px;' }, [
-                          h('strong', `#${index + 1}`),
-                          h('span', {
-                            style: `font-size: 12px; padding: 2px 8px; border-radius: 999px; ${live.available ? 'background: rgba(103,194,58,.15); color: #67c23a;' : 'background: rgba(230,162,60,.16); color: #e6a23c;'}`,
-                          }, live.available ? `可用 · ${live.plugin || 'koishi'}` : '命令未加载（运行时自动隐藏）'),
-                          h('label', { style: 'display: inline-flex; align-items: center; gap: 4px; font-size: 12px; cursor: pointer;' }, [
-                            h('input', { type: 'checkbox', checked: item.enabled, onChange: event => { item.enabled = event.target.checked; dirty.value = true; } }),
-                            '启用',
-                          ]),
-                          h('label', { style: 'display: inline-flex; align-items: center; gap: 4px; font-size: 12px; cursor: pointer;' }, [
-                            h('input', { type: 'checkbox', checked: item.adminOnly, onChange: event => { item.adminOnly = event.target.checked; dirty.value = true; } }),
-                            '仅管理员',
-                          ]),
-                        ]),
-                        h('div', { style: 'display: flex; gap: 6px;' }, [
-                          btn('↑', () => moveButton(index, -1), { small: true, disabled: index === 0 }),
-                          btn('↓', () => moveButton(index, 1), { small: true, disabled: index === buttons.value.length - 1 }),
-                          btn('删除', () => removeButton(index), { small: true, danger: true }),
-                        ]),
-                      ]),
-                      h('div', { style: 'display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px;' }, [
-                        h('label', { style: 'font-size: 12px;' }, [
-                          h('div', { style: 'margin-bottom: 4px; opacity: .78;' }, '触发命令（可带参数）'),
-                          h('input', { type: 'text', value: item.command, placeholder: '如 /anime 或 /coser', style: inputStyle, onInput: event => { item.command = event.target.value; dirty.value = true; } }),
-                        ]),
-                        h('label', { style: 'font-size: 12px;' }, [
-                          h('div', { style: 'margin-bottom: 4px; opacity: .78;' }, '按钮显示文字'),
-                          h('input', { type: 'text', value: item.label, placeholder: live.defaultLabel || '留空跟随命令名', style: inputStyle, onInput: event => { item.label = event.target.value; dirty.value = true; } }),
-                        ]),
-                        h('label', { style: 'font-size: 12px;' }, [
-                          h('div', { style: 'margin-bottom: 4px; opacity: .78;' }, '点击行为'),
-                          h('select', { value: item.mode, style: inputStyle, onChange: event => { item.mode = event.target.value; dirty.value = true; } }, [
-                            h('option', { value: 'auto' }, '自动（群回调 / 预填）'),
-                            h('option', { value: 'execute' }, '直接执行'),
-                            h('option', { value: 'input' }, '仅预填输入框'),
-                          ]),
-                        ]),
-                        h('label', { style: 'font-size: 12px;' }, [
-                          h('div', { style: 'margin-bottom: 4px; opacity: .78;' }, '显示范围'),
-                          h('select', { value: item.scope, style: inputStyle, onChange: event => { item.scope = event.target.value; dirty.value = true; } }, [
-                            h('option', { value: 'both' }, '私聊与群聊'),
-                            h('option', { value: 'group' }, '仅群聊'),
-                            h('option', { value: 'direct' }, '仅私聊'),
-                          ]),
-                        ]),
-                      ]),
-                    ]);
-                  })),
-              ]),
-              h('section', { style: cardStyle }, [
-                h('h2', { style: 'font-size: 16px; margin: 0 0 10px;' }, '已安装命令目录（动态发现）'),
-                h('div', { style: 'display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px;' }, [
-                  h('input', { type: 'search', value: search.value, placeholder: '搜索命令、别名、插件名或说明', style: `${inputStyle} flex: 1; min-width: 220px;`, onInput: event => { search.value = event.target.value; } }),
-                  h('select', { value: pluginFilter.value, style: `${inputStyle} width: auto; min-width: 130px;`, onChange: event => { pluginFilter.value = event.target.value; } }, [
-                    h('option', { value: 'all' }, '全部插件'),
-                    ...pluginNames.value.map(name => h('option', { value: name }, name)),
-                  ]),
-                ]),
-                !filteredDiscovered.value.length
-                  ? h('p', { style: 'margin: 0; font-size: 13px; opacity: .72;' }, '没有匹配的命令。')
-                  : h('div', { style: 'display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto; padding-right: 4px;' },
-                    filteredDiscovered.value.map(item => {
-                      const added = configuredHeads.value.has(item.command.toLowerCase());
-                      return h('div', {
-                        key: item.command,
-                        style: 'display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--k-color-divider, rgba(128,128,128,.22));',
-                      }, [
-                        h('div', { style: 'min-width: 0;' }, [
-                          h('div', { style: 'display: flex; flex-wrap: wrap; align-items: center; gap: 6px;' }, [
-                            h('code', { style: 'font-weight: 600;' }, item.command),
-                            h('span', { style: 'font-size: 11px; padding: 1px 6px; border-radius: 4px; background: rgba(128,128,128,.16);' }, item.plugin || 'koishi'),
-                            added && h('span', { style: 'font-size: 11px; color: #67c23a;' }, '已在菜单'),
-                          ]),
-                          item.description && h('div', { style: 'font-size: 12px; opacity: .76; margin-top: 2px;' }, item.description),
-                        ]),
-                        btn('+ 加入菜单', () => addCommand(item), { small: true, disabled: buttons.value.length >= maxButtons.value }),
-                      ]);
-                    })),
-              ]),
+          renderConfirmBar(),
+          notice.value && h('div', { role: 'status', class: 'qqbm-alert qqbm-alert--info' }, [
+            h('div', { class: 'qqbm-alert-body' }, [icon('check', 15), h('span', notice.value)]),
+            actionBtn(null, () => { notice.value = ''; }, { variant: 'icon', size: 'sm', ariaLabel: '关闭提示', iconName: 'close' }),
+          ]),
+          error.value && h('div', { role: 'alert', class: 'qqbm-alert qqbm-alert--danger' }, [
+            h('div', { class: 'qqbm-alert-body' }, [icon('warning', 15), h('span', error.value)]),
+            actionBtn(null, () => { error.value = ''; }, { variant: 'icon', size: 'sm', ariaLabel: '关闭错误', iconName: 'close' }),
+          ]),
+          state.value && h('div', { class: 'qqbm-workspace' }, [
+            h('div', { class: 'qqbm-main-col', inert: busy() ? '' : undefined }, [
+              renderSectionCard(),
+              renderButtonsCard(),
+              renderDiscoveredCard(),
             ].filter(Boolean)),
-            h('aside', { style: `${cardStyle} position: sticky; top: 16px;` }, [
-              h('div', { style: 'display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 12px;' }, [
-                h('h2', { style: 'font-size: 16px; margin: 0;' }, 'QQ 菜单实时预览'),
-                h('select', { value: previewMode.value, style: `${inputStyle} width: auto;`, onChange: event => { previewMode.value = event.target.value; } }, [
-                  h('option', { value: 'group-user' }, '群聊 · 普通用户'),
-                  h('option', { value: 'group-admin' }, '群聊 · 管理员'),
-                  h('option', { value: 'direct-user' }, '私聊 · 普通用户'),
-                  h('option', { value: 'direct-admin' }, '私聊 · 管理员'),
-                ]),
-              ]),
-              h('div', { style: 'background: #232428; color: #f2f3f5; border-radius: 12px; padding: 14px; font-family: -apple-system, BlinkMacSystemFont, sans-serif;' }, [
-                state.value.hasBanner && h('div', {
-                  style: 'height: 84px; border-radius: 8px; margin-bottom: 12px; background: linear-gradient(135deg, #2d3859, #51355a); display: flex; align-items: center; justify-content: center; font-size: 12px; color: rgba(255,255,255,.78);',
-                }, '自定义横幅图片（已配置）'),
-                h('div', { style: 'font-size: 16px; font-weight: 700; margin-bottom: 6px;' }, state.value.title),
-                state.value.subtitle && h('div', { style: 'font-size: 13px; color: #c9cdd4; margin-bottom: 12px;' }, state.value.subtitle),
-                !preview.value.rows.length
-                  ? h('div', { style: 'padding: 16px; text-align: center; font-size: 12px; color: #909399; border: 1px dashed #444; border-radius: 8px;' }, '当前视角下无展示按钮')
-                  : h('div', { style: 'display: flex; flex-direction: column; gap: 8px;' }, preview.value.rows.map((row, rowIndex) =>
-                    h('div', {
-                      key: rowIndex,
-                      style: `display: grid; grid-template-columns: repeat(${row.buttons.length}, minmax(0, 1fr)); gap: 8px;`,
-                    }, row.buttons.map((buttonItem, buttonIndex) =>
-                      h('div', {
-                        key: buttonIndex,
-                        title: buttonItem.command || buttonItem.label,
-                        style: 'border: 1px solid #3578d4; border-radius: 6px; padding: 7px 6px; text-align: center; color: #4ba3ff; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;',
-                      }, [
-                        h('span', buttonItem.label),
-                        h('span', { style: 'margin-left: 4px; font-size: 10px; opacity: .7;' }, buttonItem.tag),
-                      ]))))),
-              ]),
-              h('div', { style: 'margin-top: 12px; font-size: 12px; opacity: .8;' },
-                `键盘布局：${preview.value.totalRows} / 5 行 · 共 ${preview.value.totalButtons} / 25 个按钮`),
-              preview.value.truncated && h('p', { role: 'alert', style: 'margin: 8px 0 0; font-size: 12px; color: #e6a23c;' },
-                `超出 QQ 键盘 5 行上限，当前视角下末尾 ${preview.value.overflowCount} 个按钮将被截断。`),
-            ]),
+            renderPreviewAside(),
           ]),
         ]),
       }),
