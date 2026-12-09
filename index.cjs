@@ -2,15 +2,17 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { Context, Schema } = require('koishi');
-const { PanelStore } = require('./lib/store.cjs');
+const { DEFAULT_TITLE, PanelStore } = require('./lib/store.cjs');
 const {
   listKoishiCommands,
+  findKoishiCommand,
   resolveKoishiCommand,
+  sessionForFilter,
   canUseKoishiCommand,
   executeKoishiCommand,
   syncPanelCommandSchema,
 } = require('./lib/commands.cjs');
-const { createQQButtonMenuTransport } = require('./lib/qq.cjs');
+const { createQQButtonMenuTransport, isBotSender } = require('./lib/qq.cjs');
 const { PanelController } = require('./lib/controller.cjs');
 
 // Keep earlier console layouts available after the package rename.
@@ -21,7 +23,7 @@ exports.inject = { optional: ['console'] };
 
 exports.Config = Schema.intersect([
   Schema.object({
-    title: Schema.string().default('Koishi 快捷菜单').description('QQ 互动卡片主标题。'),
+    title: Schema.string().default(DEFAULT_TITLE).description('QQ 互动卡片主标题。'),
     subtitle: Schema.string().default('').description('卡片副标题；留空时自动沿用已注册插件的状态摘要。'),
     quickCommand: Schema.string().default('').description('标题栏右侧可选快捷指令（如 /help all）；留空不展示或由已注册插件提供。'),
     quickLabel: Schema.string().default('').description('快捷指令显示文案。'),
@@ -40,7 +42,7 @@ exports.Config = Schema.intersect([
       .description('允许私聊唤出菜单的 QQ openid 白名单。留空或填入 * 时允许所有账号。'),
     adminUsers: Schema.array(Schema.string().pattern(/\S/)).default([])
       .description('可以使用 adminOnly 按钮的管理员 QQ openid 列表，请填写具体账号。'),
-    dataDir: Schema.string().default(DEFAULT_DATA_DIR)
+    dataDir: Schema.string().pattern(/\S/).default(DEFAULT_DATA_DIR)
       .description('菜单的控制台配置文件（panel.json）所在目录，相对 Koishi 的 baseDir 解析。'),
   }).description('触发与权限'),
   Schema.object({
@@ -64,7 +66,7 @@ exports.Config = Schema.intersect([
       ]).default('both').description('显示范围。'),
       adminOnly: Schema.boolean().default(false).description('仅管理员可见与可执行。'),
       enabled: Schema.boolean().default(true).description('是否启用。'),
-    })).default([]).description('自定义扩展按钮。可在控制台「QQ 消息按钮菜单」中拖拽排序和实时预览。'),
+    })).default([]).description('自定义扩展按钮。可在控制台「QQ 消息按钮菜单」中调整顺序、配置按钮和实时预览。'),
   }).description('按钮布局'),
 ]);
 
@@ -87,8 +89,8 @@ exports.apply = (ctx, rawConfig = {}) => {
   const commandName = (rawConfig.commandName || 'panel').trim() || 'panel';
 
   const canAccess = session => {
-    if (session.platform !== 'qq') return false;
-    if (session.isDirect) return !allowed.size || allowed.has('*') || allowed.has(session.userId);
+    if (!session || session.platform !== 'qq' || isBotSender(session)) return false;
+    if (session.isDirect) return !allowed.size || allowed.has('*') || (Boolean(session.userId) && allowed.has(session.userId));
     return groupChat;
   };
 
@@ -102,8 +104,10 @@ exports.apply = (ctx, rawConfig = {}) => {
     store,
     config: rawConfig,
     listCommands: () => listKoishiCommands(ctx),
+    findCommand: text => findKoishiCommand(ctx, text),
     resolveCommand: text => resolveKoishiCommand(ctx, text),
-    canUseCommand: (session, text) => canUseKoishiCommand(ctx, session, text),
+    createFilterSession: session => sessionForFilter(session),
+    canUseCommand: (session, text, command) => canUseKoishiCommand(ctx, session, text, command),
     executeCommand: (session, text) => executeKoishiCommand(ctx, session, text),
     isAdmin: session => admins.has(session.userId),
     onSchemaChange: discovered => syncPanelCommandSchema(ctx, discovered),
@@ -117,7 +121,7 @@ exports.apply = (ctx, rawConfig = {}) => {
       controller.refreshSchema();
     });
   };
-  controller.refreshSchema();
+  scheduleSchemaRefresh();
   ctx.on?.('ready', scheduleSchemaRefresh);
   ctx.on?.('command-added', scheduleSchemaRefresh);
   ctx.on?.('command-removed', scheduleSchemaRefresh);
@@ -136,22 +140,22 @@ exports.apply = (ctx, rawConfig = {}) => {
   Object.defineProperty(service, Context.current, { value: ctx, enumerable: false });
   ctx.set('qqButtonMenu', service);
 
-  ctx.command(commandName, '打开 QQ 消息按钮菜单')
+  const scope = ctx.intersect ? ctx.intersect(canAccess) : ctx;
+  scope.command(commandName, '打开 QQ 消息按钮菜单')
     .alias('/' + commandName)
     .action(async ({ session }) => {
-      if (!canAccess(session)) return;
       const sent = await sendPanel(session);
       if (!sent) return '当前会话暂不支持发送 QQ 消息按钮菜单。';
     });
 
   ctx.on('interaction/button', session => {
     if (!groupChat) return;
-    return transport.handleButton(session, (actor, payload) => controller.resolveCallback(actor, payload));
+    return transport.handleButton(session, (clickSession, payload) => controller.resolveCallback(clickSession, payload));
   });
 
   if (openOnBareMention && groupChat) {
     ctx.middleware((session, next) => {
-      if (transport.isBareGroupMention(session) && canAccess(session)) {
+      if (transport.isBareGroupMention(session)) {
         return sendPanel(session).then(sent => (sent ? undefined : next()));
       }
       return next();

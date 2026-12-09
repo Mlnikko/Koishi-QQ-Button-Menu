@@ -32,6 +32,11 @@ test('PanelStore persists console overrides and resets automatically when koishi
   assert.deepEqual(reloaded.current().sections, ['bridge:chat']);
   assert.equal(reloaded.current().buttons[0].command, '/coser');
 
+  const snapshotBefore = reloaded.snapshot();
+  assert.equal(snapshotBefore.buttonsWithIds.length, 1);
+  assert.match(snapshotBefore.buttonsWithIds[0].buttonId, /^qq_panel_btn_[a-f0-9]{12}$/);
+  assert.equal(Object.hasOwn(reloaded.current().buttons[0], 'buttonId'), false);
+
   // Changing base config invalidates stale override cleanly.
   const changedBase = new PanelStore(file, {
     sections: null,
