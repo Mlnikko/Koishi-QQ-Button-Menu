@@ -1,7 +1,7 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const { Schema } = require('koishi');
+const { Context, Schema } = require('koishi');
 const { PanelStore } = require('./lib/store.cjs');
 const {
   listKoishiCommands,
@@ -127,12 +127,14 @@ exports.apply = (ctx, rawConfig = {}) => {
     return transport.sendPanel(session, controller.buildPanel(session));
   };
 
-  ctx.set('qqButtonMenu', {
+  const service = {
     send: sendPanel,
     registerProvider: provider => controller.registerProvider(provider),
     wrapInteractionSession: (session, eventId) => transport.wrapInteractionSession(session, eventId),
     panelState: () => controller.panelState(),
-  });
+  };
+  Object.defineProperty(service, Context.current, { value: ctx, enumerable: false });
+  ctx.set('qqButtonMenu', service);
 
   ctx.command(commandName, '打开 QQ 消息按钮菜单')
     .alias('/' + commandName)

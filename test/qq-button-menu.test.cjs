@@ -239,3 +239,22 @@ test('QQ button menu enforces the 5x5 keyboard limit, caches banner failures, an
   assert.equal(isBareGroupMention({ ...base, quote: { id: 'q1' } }), false);
   assert.equal(isBareGroupMention({ ...base, isDirect: true }), false);
 });
+
+test('qqButtonMenu service exposes non-enumerable Context.current so Koishi Console recognizes it as loaded', async t => {
+  const { Context } = require('koishi');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-btn-svc-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const app = new App();
+  app.baseDir = root;
+  const fork = app.plugin(qqButtonMenu, { dataDir: path.join(root, 'panel') });
+  await app.start();
+  try {
+    const instance = app.get('qqButtonMenu');
+    assert.ok(instance);
+    const owner = Reflect.getOwnPropertyDescriptor(instance, Context.current)?.value;
+    assert.equal(owner?.scope?.uid, fork.runtime.uid);
+    assert.equal(Object.keys(instance).includes(Context.current), false);
+  } finally {
+    await app.stop();
+  }
+});
