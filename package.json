@@ -1,6 +1,6 @@
 {
   "name": "koishi-plugin-qq-button-menu",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "QQ 消息按钮菜单。自动发现 Koishi 插件命令，支持可视化排版、QQ 回调被动回复和 ctx.qqButtonMenu 服务。",
   "main": "index.cjs",
   "types": "index.d.ts",

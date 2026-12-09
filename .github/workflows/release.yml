@@ -57,7 +57,7 @@ jobs:
           npm install --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP"/package/*.tgz koishi@4.18.11
           node <<'NODE'
           const assert = require('node:assert/strict');
-          const { App } = require('koishi');
+          const { App, Context } = require('koishi');
           const buttonMenu = require('koishi-plugin-qq-button-menu');
 
           async function smoke() {
@@ -69,6 +69,7 @@ jobs:
               assert.ifError(fork.runtime.error);
               assert.equal(buttonMenu.name, 'qq-button-menu');
               assert.equal(typeof app.qqButtonMenu?.registerProvider, 'function');
+              assert.ok(Reflect.getOwnPropertyDescriptor(app.get('qqButtonMenu'), Context.current)?.value);
               assert.ok(app.$commander.get('panel'));
             } finally {
               await app.stop();

@@ -1,12 +1,12 @@
 # Koishi-QQ-Button-Menu
 
-QQ 消息按钮菜单会将 Koishi 指令（如 `/anime`、`/coser`、`/lm.models`）放进 QQ Markdown 消息的可点击按钮中。控制台支持拖拽排序和实时预览。插件还负责 QQ `INTERACTION_CREATE` 回调去重和 `<passive eventId seq>` 被动回复，并通过 `ctx.qqButtonMenu` 接受其他插件注册的分组帮助按钮。
+QQ 消息按钮菜单会将 Koishi 指令（如 `/anime`、`/coser`、`/lm.models`）放进 QQ Markdown 消息的可点击按钮中。控制台支持调整顺序和实时预览。插件还负责 QQ `INTERACTION_CREATE` 回调去重和 `<passive eventId seq>` 被动回复，并通过 `ctx.qqButtonMenu` 接受其他插件注册的分组帮助按钮。
 
 插件可独立运行，也可搭配 `koishi-plugin-chatgpt-bridge` 展示主桥的帮助分类。
 
 ## 快速开始
 
-包名为 `koishi-plugin-qq-button-menu`。从源码安装时，在本目录运行 `npm pack`，然后在 Koishi 实例目录执行 `npm install /路径/koishi-plugin-qq-button-menu-0.1.0.tgz`。
+包名为 `koishi-plugin-qq-button-menu`。从源码安装时，在本目录运行 `npm pack`。然后在 Koishi 实例目录运行 `npm install`，将生成的 `.tgz` 文件路径作为参数。
 
 在 `koishi.yml` 中启用插件。
 
