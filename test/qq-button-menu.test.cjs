@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { setTimeout: delay } = require('node:timers/promises');
+const { setImmediate: nextTurn } = require('node:timers/promises');
 const { App, Bot, h } = require('koishi');
 const qqButtonMenu = require('../index.cjs');
 const { createQQButtonMenuTransport, isBareGroupMention } = require('../lib/qq.cjs');
@@ -19,7 +19,7 @@ test('qq-button-menu runs standalone without chatgpt-bridge, discovers sibling c
   const rich = [];
   const passiveSends = [];
   const consoleListeners = new Map();
-  let ackCount = 0;
+  const acknowledgements = [];
 
   class MockQQ extends Bot {
     async start() { this.online(); }
@@ -32,7 +32,7 @@ test('qq-button-menu runs standalone without chatgpt-bridge, discovers sibling c
     bot = new MockQQ(ctx, { intents: 1 << 26, manualAcknowledge: true }, 'qq');
     bot.user = { id: 'bot-1' };
     bot.internal = {
-      acknowledgeInteraction: async () => { ackCount++; },
+      acknowledgeInteraction: async (id, { code }) => { acknowledgements.push([id, code]); },
       sendMessage: async (channel, data) => { rich.push({ kind: 'group', channel, data }); return { id: 'g-msg' }; },
       sendPrivateMessage: async (channel, data) => { rich.push({ kind: 'direct', channel, data }); return { id: 'd-msg' }; },
     };
@@ -108,7 +108,7 @@ test('qq-button-menu runs standalone without chatgpt-bridge, discovers sibling c
   });
 
   await app.start();
-  await delay(20);
+  await nextTurn(); // The plugin coalesces command changes with setImmediate().
 
   // Register an optional section provider dynamically.
   let sectionCalls = 0;
@@ -196,6 +196,7 @@ test('qq-button-menu runs standalone without chatgpt-bridge, discovers sibling c
   await clickButton('qq_panel_sec_demo:admin', { interactionId: 'ix-sec-admin', envelopeId: 'env-sec-admin', userId: 'alice' });
   await clickButton(sectionBtn.id, { interactionId: 'ix-sec-spoof', envelopeId: 'env-sec-spoof', userId: 'alice', memberId: 'other' });
   assert.equal(sectionCalls, 1);
+  assert.deepEqual(acknowledgements, [['ix-sec', 0], ['ix-sec', 0], ['ix-sec-admin', 4]]);
 
   // Group click on an appel-gated command passes Cordis _stripped filter and avoids double-unescaping.
   const gatedSession = await clickButton(gatedBtn.id, { interactionId: 'ix-gated', envelopeId: 'env-gated' });
@@ -205,7 +206,7 @@ test('qq-button-menu runs standalone without chatgpt-bridge, discovers sibling c
   // Clicking external button wraps session.send with <passive> and replies caption on next seq.
   await clickButton(animeBtn.id, { interactionId: 'ix-1', envelopeId: 'env-1' });
   assert.equal(animeCalls, 1);
-  assert.equal(ackCount, 4);
+  assert.deepEqual(acknowledgements.slice(3), [['ix-gated', 0], ['ix-1', 0]]);
   assert.equal(passiveSends[0][0].type, 'passive');
   assert.deepEqual(passiveSends[0][0].attrs, { eventId: 'env-1', seq: 1 });
   assert.equal(rich.at(-1).data.event_id, 'env-1');
@@ -242,7 +243,7 @@ test('qq-button-menu runs standalone without chatgpt-bridge, discovers sibling c
 
   // Disposing sibling plugin removes its button dynamically.
   await danbooruLike.dispose();
-  await delay(20);
+  await nextTurn();
   await sendMsg('/panel', { userId: 'alice', isDirect: false });
   assert.equal(rich.at(-1).data.keyboard, undefined);
 
@@ -263,7 +264,7 @@ for (const buttonId of ['qq_panel_sec_demo:chat', 'qq_panel_btn_ping']) {
       platform: 'qq', isDirect: false, channelId: 'group', userId: 'user', bot, timestamp: Date.now(),
       event: { button: { id: buttonId, data: buttonId } },
       qq: { t: 'INTERACTION_CREATE', id: envelopeId, d: { id: 'click', type: 11, group_openid: 'group' } },
-    }, () => handler);
+    }, (_actor, _payload, dispatch) => dispatch(handler));
 
     await deliver('first');
     assert.equal(handler.mock.callCount(), 0);
@@ -339,7 +340,6 @@ test('PanelController isolates throwing providers and banner cache handles forge
     findCommand: text => (text === '/ping' ? { name: 'ping' } : undefined),
     resolveCommand: text => (text === '/ping' ? { command: { name: 'ping' }, plugin: 'core', description: 'pong' } : undefined),
     canUseCommand: () => true,
-    executeCommand: (_session, text) => 'ok:' + text,
   });
   let sectionLookups = 0;
   controller.registerProvider({
@@ -361,9 +361,9 @@ test('PanelController isolates throwing providers and banner cache handles forge
   const panel = controller.buildPanel({ isDirect: false });
   assert.equal(panel.sections.length, 1);
   assert.equal(panel.actions.length, 1);
-  const btnCallback = controller.resolveCallback({ isDirect: false }, { kind: 'button', data: panel.actions[0].buttonId });
+  const command = controller.callbackCommand({ isDirect: false }, panel.actions[0].buttonId);
   assert.equal(sectionLookups, 1, 'button callback resolution must not invoke section providers');
-  assert.equal(btnCallback({}), 'ok:/ping');
+  assert.equal(command, '/ping');
 
   // Calling forget() while an upload is in flight must prevent a stale failure from poisoning future calls.
   const cache = createBannerCache();

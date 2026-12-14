@@ -13,8 +13,8 @@ const REASON_MESSAGES = {
 };
 
 const MODE_OPTIONS = [
-  ['auto', '自动', '群聊使用被动回调，私聊直接发送指令'],
-  ['execute', '直接执行', '点击后立即执行对应指令'],
+  ['auto', '自动', '群聊优先回调，未订阅回调时预填，私聊直接发送指令'],
+  ['execute', '直接执行', '群聊优先回调，未订阅回调或私聊时直接发送指令'],
   ['input', '仅预填', '仅将命令填入输入框，便于补充参数'],
 ];
 
@@ -32,6 +32,11 @@ const CHAT_PERSPECTIVES = [
 const ROLE_PERSPECTIVES = [
   ['user', '普通用户'],
   ['admin', '管理员'],
+];
+
+const CALLBACK_PERSPECTIVES = [
+  ['on', '有回调'],
+  ['off', '无回调'],
 ];
 
 const MODE_LABELS = Object.fromEntries(MODE_OPTIONS.map(([v, label]) => [v, label]));
@@ -953,14 +958,47 @@ const selectControl = (value, options, onChange, ariaLabel) => h('div', { class:
   h('span', { class: 'qqbm-select-arrow' }, [icon('chevronDown', 13)]),
 ]);
 
+// Keep the editable fields in a stable order for comparisons and RPC saves.
+const buttonConfig = ({ command = '', label = '', mode = 'auto', scope = 'both', adminOnly = false, enabled = true }) =>
+  ({ command, label, mode, scope, adminOnly, enabled });
+
 const QQButtonMenuPage = {
   setup() {
     const state = ref(null);
     const sections = ref([]);
+    const sectionBase = ref(null);
     const buttons = ref([]);
-    const loading = ref(false);
-    const saving = ref(false);
-    const dirty = ref(false);
+    const pendingRequest = ref(null);
+    const busy = () => pendingRequest.value !== null;
+
+    const sectionSelection = computed(() => {
+      const items = sections.value;
+      const saved = state.value?.sectionSelection;
+      if ((sectionBase.value === null || saved === null) && items.every(s => s.enabled)) return null;
+      // Preserve offline IDs and raw selectors. Split a raw selector only if
+      // one of the providers sharing that ID has been deselected.
+      const selected = new Set(sectionBase.value);
+      const rawId = s => s.id.slice(s.providerId.length + 1);
+      for (const s of items) {
+        if (s.enabled) continue;
+        selected.delete(s.id);
+        selected.delete(rawId(s));
+      }
+      for (const s of items) if (s.enabled && !selected.has(rawId(s))) selected.add(s.id);
+      // Section order is defined by providers, not the order of toggles.
+      return saved?.length === selected.size && saved.every(id => selected.has(id)) ? saved : [...selected];
+    });
+
+    const changes = computed(() => {
+      const saved = state.value;
+      const patch = {};
+      if (!saved) return patch;
+      const draft = buttons.value.map(buttonConfig);
+      if (JSON.stringify(draft) !== JSON.stringify(saved.buttons)) patch.buttons = draft;
+      if (sectionSelection.value !== saved.sectionSelection) patch.sections = sectionSelection.value;
+      return patch;
+    });
+    const dirty = computed(() => Object.keys(changes.value).length > 0);
     const notice = ref('');
     const error = ref('');
     const pendingConfirm = ref(null); // 'reset' | 'refresh' | null
@@ -969,6 +1007,7 @@ const QQButtonMenuPage = {
     const hideAdded = ref(false);
     const previewChat = ref('group');
     const previewRole = ref('user');
+    const previewCallbacks = ref('on');
     const expandedUids = ref(new Set());
     const hoveredUid = ref(null);
     const highlightedTarget = ref(null); // number (_uid) | 'sections' | null
@@ -977,7 +1016,6 @@ const QQButtonMenuPage = {
 
     let disposed = false;
     let nextButtonUid = 0;
-    let requestSeq = 0;
     let highlightTimer;
 
     const flashHighlight = (target, selector) => {
@@ -990,38 +1028,37 @@ const QQButtonMenuPage = {
     };
 
     const hydrate = data => {
-      state.value = data;
       sections.value = (data.sections || []).map(item => ({ ...item }));
-      buttons.value = (data.buttons || []).map(item => ({
-        _uid: ++nextButtonUid,
-        command: item.command || '',
-        label: item.label || '',
-        mode: item.mode || 'auto',
-        scope: item.scope || 'both',
-        adminOnly: Boolean(item.adminOnly),
-        enabled: item.enabled !== false,
-      }));
-      const existingUids = new Set(buttons.value.map(item => item._uid));
-      expandedUids.value = new Set([...expandedUids.value].filter(uid => existingUids.has(uid)));
-      dirty.value = false;
+      sectionBase.value = data.sectionSelection === undefined
+        ? sections.value.filter(s => s.enabled).map(s => s.id) : data.sectionSelection;
+      const saved = (data.buttons || []).map(buttonConfig);
+      state.value = { ...data, buttons: saved, sectionSelection: sectionBase.value };
+      buttons.value = saved.map(item => ({ ...item, _uid: ++nextButtonUid }));
+      expandedUids.value = new Set();
       pendingConfirm.value = null;
     };
 
-    const executeRefresh = async () => {
-      if (disposed || loading.value || saving.value) return;
-      loading.value = true;
-      error.value = '';
+    // All three RPCs return the same complete panel state. Only one can be in flight.
+    const request = async (method, failPrefix, successMessage = '', ...args) => {
+      if (disposed || busy()) return;
+      pendingRequest.value = method;
       pendingConfirm.value = null;
-      const seq = ++requestSeq;
+      error.value = notice.value = '';
       try {
-        const data = await send('qq-button-menu/state');
-        if (!disposed && seq === requestSeq) hydrate(data);
+        const data = await send('qq-button-menu/' + method, ...args);
+        if (disposed) return;
+        hydrate(data);
+        notice.value = successMessage;
       } catch (cause) {
-        if (!disposed && seq === requestSeq) error.value = '无法读取菜单配置。' + reasonText(cause);
+        if (!disposed) error.value = failPrefix + reasonText(cause);
       } finally {
-        loading.value = false;
+        pendingRequest.value = null;
       }
     };
+
+    const executeRefresh = () => request('state', '无法读取菜单配置。');
+    const executeReset = () => request('reset', '恢复失败：', '已恢复跟随插件配置（koishi.yml）。');
+    const save = () => request('save', '保存失败：', '已保存并立即生效，下次在 QQ 打开菜单即可看到最新布局。', changes.value);
 
     const requestRefresh = () => {
       if (dirty.value) {
@@ -1091,17 +1128,15 @@ const QQButtonMenuPage = {
 
     const buttonLiveInfos = computed(() => buttons.value.map(item => resolveLiveInfo(item.command)));
 
-    const markDirty = () => {
-      dirty.value = true;
+    const onEdit = () => {
       notice.value = '';
       pendingConfirm.value = null;
     };
 
     const toggleExpand = uid => {
-      const next = new Set(expandedUids.value);
-      if (next.has(uid)) next.delete(uid);
-      else next.add(uid);
-      expandedUids.value = next;
+      const expanded = expandedUids.value;
+      if (expanded.has(uid)) expanded.delete(uid);
+      else expanded.add(uid);
     };
 
     const appendButton = (overrides = {}, { expand = false } = {}) => {
@@ -1111,85 +1146,37 @@ const QQButtonMenuPage = {
       }
       error.value = '';
       const uid = ++nextButtonUid;
-      buttons.value.push({
-        _uid: uid,
-        command: '',
-        label: '',
-        mode: 'auto',
-        scope: 'both',
-        adminOnly: false,
-        enabled: true,
-        ...overrides,
-      });
+      buttons.value.push({ _uid: uid, ...buttonConfig(overrides) });
       if (expand) {
-        const next = new Set(expandedUids.value);
-        next.add(uid);
-        expandedUids.value = next;
+        expandedUids.value.add(uid);
         if (typeof document !== 'undefined') {
           setTimeout(() => {
             document.querySelector(`[data-btn-cmd="${uid}"]`)?.focus?.();
           }, 0);
         }
       }
-      markDirty();
+      onEdit();
     };
 
     const reorderButton = (fromIndex, toIndex) => {
       if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0
         || fromIndex >= buttons.value.length || toIndex >= buttons.value.length) return;
-      const next = buttons.value.slice();
-      const [item] = next.splice(fromIndex, 1);
-      next.splice(toIndex, 0, item);
-      buttons.value = next;
-      markDirty();
+      const [item] = buttons.value.splice(fromIndex, 1);
+      buttons.value.splice(toIndex, 0, item);
+      onEdit();
     };
 
     const removeButton = index => {
-      const removed = buttons.value[index];
-      buttons.value = buttons.value.filter((_, idx) => idx !== index);
-      if (removed && expandedUids.value.has(removed._uid)) {
-        const next = new Set(expandedUids.value);
-        next.delete(removed._uid);
-        expandedUids.value = next;
-      }
-      markDirty();
+      const [removed] = buttons.value.splice(index, 1);
+      if (removed) expandedUids.value.delete(removed._uid);
+      onEdit();
     };
 
     const setAllSections = enabled => {
-      sections.value = sections.value.map(item => ({ ...item, enabled }));
-      markDirty();
+      for (const item of sections.value) item.enabled = enabled;
+      sectionBase.value = enabled ? null : [];
+      onEdit();
     };
-
-    const runMutation = async (action, failPrefix, successMessage) => {
-      if (disposed || saving.value || loading.value) return;
-      saving.value = true;
-      error.value = '';
-      notice.value = '';
-      pendingConfirm.value = null;
-      const seq = ++requestSeq;
-      try {
-        const updated = await action();
-        if (!disposed && seq === requestSeq) {
-          hydrate(updated);
-          notice.value = successMessage;
-        }
-      } catch (cause) {
-        if (!disposed && seq === requestSeq) error.value = failPrefix + reasonText(cause);
-      } finally {
-        saving.value = false;
-      }
-    };
-
-    const save = () => runMutation(
-      () => send('qq-button-menu/save', {
-        ...(sections.value.length ? { sections: sections.value.filter(item => item.enabled).map(item => item.id) } : {}),
-        buttons: buttons.value.map(({ command, label, mode, scope, adminOnly, enabled }) => ({
-          command, label, mode, scope, adminOnly, enabled,
-        })),
-      }),
-      '保存失败：',
-      '已保存并立即生效，下次在 QQ 打开菜单即可看到最新布局。',
-    );
 
     const requestReset = () => {
       if (!state.value?.overridden && dirty.value) {
@@ -1202,17 +1189,12 @@ const QQButtonMenuPage = {
       }
     };
 
-    const executeReset = () => runMutation(
-      () => send('qq-button-menu/reset'),
-      '恢复失败：',
-      '已恢复跟随插件配置（koishi.yml）。',
-    );
-
     const preview = computed(() => {
       const maxRows = state.value?.limits?.maxRows || 5;
       const maxPerRow = state.value?.limits?.maxPerRow || 5;
       const isDirect = previewChat.value === 'direct';
       const isAdmin = previewRole.value === 'admin';
+      const useCallback = !isDirect && previewCallbacks.value === 'on';
       const visibleSections = sections.value.filter(item => item.enabled);
       const rows = [];
       for (let i = 0; i < visibleSections.length && rows.length < maxRows; i += 3) {
@@ -1221,13 +1203,13 @@ const QQButtonMenuPage = {
           buttons: visibleSections.slice(i, i + 3).map(item => ({
             id: item.id,
             label: item.label,
-            tag: isDirect ? '直发' : '回调',
+            tag: isDirect ? '直发' : useCallback ? '回调' : '预填',
           })),
         });
       }
 
       const eligible = [];
-      const hiddenReasons = { disabled: 0, scope: 0, admin: 0, empty: 0, unavailable: 0 };
+      const hiddenReasons = { disabled: 0, scope: 0, admin: 0, callback: 0, empty: 0, unavailable: 0 };
       buttons.value.forEach((item, index) => {
         if (!item.enabled) { hiddenReasons.disabled++; return; }
         if ((item.scope === 'direct' && !isDirect) || (item.scope === 'group' && isDirect)) {
@@ -1235,22 +1217,25 @@ const QQButtonMenuPage = {
           return;
         }
         if (item.adminOnly && !isAdmin) { hiddenReasons.admin++; return; }
+        if (item.adminOnly && !isDirect && (!useCallback || item.mode === 'input')) {
+          hiddenReasons.callback++;
+          return;
+        }
         const cmd = String(item.command || '').trim();
         if (!cmd) { hiddenReasons.empty++; return; }
         const info = buttonLiveInfos.value[index];
         if (!info?.available) { hiddenReasons.unavailable++; return; }
         const label = (String(item.label || '').trim() || info.defaultLabel || cmd).slice(0, MAX_LABEL_LENGTH);
-        const tag = item.mode === 'input' ? '预填' : isDirect ? '直发' : '回调';
+        const tag = item.mode === 'input' ? '预填' : useCallback ? '回调'
+          : isDirect || item.mode === 'execute' ? '直发' : '预填';
         eligible.push({ uid: item._uid, label, tag, command: cmd });
       });
 
-      const remainingRows = Math.max(0, maxRows - rows.length);
+      const remainingRows = maxRows - rows.length;
       const maxSlots = remainingRows * maxPerRow;
       const overflowCount = Math.max(0, visibleSections.length - maxRows * 3) + Math.max(0, eligible.length - maxSlots);
-      const visibleActions = remainingRows > 0 ? eligible.slice(0, maxSlots) : [];
-      const perRow = visibleActions.length <= remainingRows
-        ? 1
-        : Math.min(maxPerRow, Math.ceil(visibleActions.length / remainingRows));
+      const visibleActions = eligible.slice(0, maxSlots);
+      const perRow = visibleActions.length ? Math.ceil(visibleActions.length / remainingRows) : 1;
       for (let i = 0; i < visibleActions.length; i += perRow) {
         rows.push({ kind: 'action', buttons: visibleActions.slice(i, i + perRow) });
       }
@@ -1259,6 +1244,7 @@ const QQButtonMenuPage = {
         hiddenReasons.disabled && `${hiddenReasons.disabled} 个已停用`,
         hiddenReasons.scope && `${hiddenReasons.scope} 个限${isDirect ? '群聊' : '私聊'}`,
         hiddenReasons.admin && `${hiddenReasons.admin} 个仅管理员`,
+        hiddenReasons.callback && `${hiddenReasons.callback} 个管理员按钮需要群回调`,
         hiddenReasons.empty && `${hiddenReasons.empty} 个未填命令`,
         hiddenReasons.unavailable && `${hiddenReasons.unavailable} 个命令未加载`,
       ].filter(Boolean);
@@ -1276,8 +1262,6 @@ const QQButtonMenuPage = {
       };
     });
 
-    const busy = () => loading.value || saving.value;
-
     const renderSectionCard = () => {
       if (!sections.value.length) return null;
       const enabledCount = sections.value.filter(item => item.enabled).length;
@@ -1288,11 +1272,16 @@ const QQButtonMenuPage = {
         h('div', { class: 'qqbm-panel-head' }, [
           h('div', { class: 'qqbm-panel-title-wrap' }, [
             h('h2', { class: 'qqbm-panel-title' }, '帮助分类'),
-            h('span', { class: 'qqbm-panel-meta qqbm-num' }, `${enabledCount} / ${sections.value.length} 已启用`),
+            h('span', { class: 'qqbm-panel-meta qqbm-num' }, sectionSelection.value === null
+              ? '自动启用全部分类' : `${enabledCount} / ${sections.value.length} 已启用`),
           ]),
           h('div', { style: 'display: flex; gap: 4px;' }, [
-            actionBtn('全选', () => setAllSections(true), { variant: 'ghost', size: 'sm', disabled: enabledCount === sections.value.length }),
-            actionBtn('全隐藏', () => setAllSections(false), { variant: 'ghost', size: 'sm', disabled: enabledCount === 0 }),
+            actionBtn('全选', () => setAllSections(true), {
+              variant: 'ghost', size: 'sm', disabled: sectionSelection.value === null, title: '包含将来注册的分类',
+            }),
+            actionBtn('全隐藏', () => setAllSections(false), {
+              variant: 'ghost', size: 'sm', disabled: sectionSelection.value?.length === 0, title: '隐藏所有分类，包括当前离线的分类',
+            }),
           ]),
         ]),
         h('div', { class: 'qqbm-section-pills' }, sections.value.map(item => h('button', {
@@ -1300,7 +1289,7 @@ const QQButtonMenuPage = {
           type: 'button',
           'aria-pressed': item.enabled,
           class: ['qqbm-section-pill', item.enabled && 'is-active'],
-          onClick: () => { item.enabled = !item.enabled; markDirty(); },
+          onClick: () => { item.enabled = !item.enabled; onEdit(); },
         }, [
           h('span', { class: 'qqbm-section-check' }, [icon('check', 10)]),
           h('span', item.label),
@@ -1375,7 +1364,7 @@ const QQButtonMenuPage = {
           h('div', { class: 'qqbm-row-actions', onClick: event => event.stopPropagation() }, [
             switchControl(item.enabled, `启用按钮 ${index + 1}`, value => {
               item.enabled = value;
-              markDirty();
+              onEdit();
             }),
             h('span', { class: 'qqbm-row-divider', 'aria-hidden': 'true' }),
             actionBtn(null, () => reorderButton(index, index - 1), {
@@ -1424,7 +1413,7 @@ const QQButtonMenuPage = {
                 maxlength: MAX_COMMAND_LENGTH,
                 placeholder: '如 /anime 或 /coser',
                 class: 'qqbm-input qqbm-mono',
-                onInput: event => { item.command = event.target.value; markDirty(); },
+                onInput: event => { item.command = event.target.value; onEdit(); },
               }),
               h('span', {
                 class: [
@@ -1448,7 +1437,7 @@ const QQButtonMenuPage = {
                 maxlength: MAX_LABEL_LENGTH,
                 placeholder: live.defaultLabel ? `留空则显示 ${live.defaultLabel}` : '留空跟随命令名',
                 class: 'qqbm-input',
-                onInput: event => { item.label = event.target.value; markDirty(); },
+                onInput: event => { item.label = event.target.value; onEdit(); },
               }),
             ]),
             h('div', { class: 'qqbm-field' }, [
@@ -1456,7 +1445,7 @@ const QQButtonMenuPage = {
               segmentedControl(
                 item.mode,
                 MODE_OPTIONS.map(([v, label]) => [v, label]),
-                value => { item.mode = value; markDirty(); },
+                value => { item.mode = value; onEdit(); },
                 { full: true, ariaLabel: '点击行为' },
               ),
               h('span', { class: 'qqbm-field-hint' }, MODE_HINTS[item.mode]),
@@ -1466,19 +1455,19 @@ const QQButtonMenuPage = {
               segmentedControl(
                 item.scope,
                 SCOPE_OPTIONS,
-                value => { item.scope = value; markDirty(); },
+                value => { item.scope = value; onEdit(); },
                 { full: true, ariaLabel: '显示范围' },
               ),
             ]),
           ]),
           h('div', { class: 'qqbm-perm-row' }, [
             h('div', [
-              h('div', { class: 'qqbm-perm-label' }, '仅管理员可见与执行'),
-              h('div', { class: 'qqbm-perm-sub' }, '开启后仅 adminUsers 名单内的账号能看到并触发此按钮'),
+              h('div', { class: 'qqbm-perm-label' }, '仅管理员可用'),
+              h('div', { class: 'qqbm-perm-sub' }, '按 adminUsers 校验。群内按钮文字公开，点击时复核身份。未订阅群回调或选择仅预填时，群内隐藏此按钮。'),
             ]),
-            switchControl(item.adminOnly, '仅管理员可见与执行', value => {
+            switchControl(item.adminOnly, '仅管理员可用', value => {
               item.adminOnly = value;
-              markDirty();
+              onEdit();
             }),
           ]),
         ]),
@@ -1602,6 +1591,8 @@ const QQButtonMenuPage = {
         h('div', { class: 'qqbm-perspective-bar' }, [
           segmentedControl(previewChat.value, CHAT_PERSPECTIVES, value => { previewChat.value = value; }, { ariaLabel: '预览会话类型' }),
           segmentedControl(previewRole.value, ROLE_PERSPECTIVES, value => { previewRole.value = value; }, { ariaLabel: '预览用户身份' }),
+          previewChat.value === 'group' && segmentedControl(previewCallbacks.value, CALLBACK_PERSPECTIVES,
+            value => { previewCallbacks.value = value; }, { ariaLabel: '模拟群回调订阅' }),
         ]),
         h('div', { class: 'qqbm-preview-body' }, [
           h('div', { class: 'qqbm-qq-card' }, [
@@ -1631,9 +1622,7 @@ const QQButtonMenuPage = {
                       : '帮助分类 · 点击定位到分类设置',
                     onClick: () => {
                       if (row.kind === 'action' && buttonItem.uid != null) {
-                        const next = new Set(expandedUids.value);
-                        next.add(buttonItem.uid);
-                        expandedUids.value = next;
+                        expandedUids.value.add(buttonItem.uid);
                         flashHighlight(buttonItem.uid, `[data-btn-uid="${buttonItem.uid}"]`);
                       } else if (row.kind === 'section') {
                         flashHighlight('sections', '[data-section-panel="true"]');
@@ -1711,7 +1700,7 @@ const QQButtonMenuPage = {
                 `已自动发现 ${state.value.discovered.length} 个可用命令 · 保存后立即生效`),
             ]),
             h('div', { class: 'qqbm-actions' }, [
-              actionBtn(loading.value ? '刷新中…' : '刷新命令', requestRefresh, {
+              actionBtn(pendingRequest.value === 'state' ? '刷新中…' : '刷新命令', requestRefresh, {
                 disabled: busy(),
                 iconName: 'refresh',
               }),
@@ -1720,9 +1709,9 @@ const QQButtonMenuPage = {
                 requestReset,
                 { disabled: busy() || (!state.value?.overridden && !dirty.value) },
               ),
-              actionBtn(saving.value ? '保存中…' : '保存更改', save, {
+              actionBtn(pendingRequest.value === 'save' ? '保存中…' : '保存更改', save, {
                 variant: dirty.value ? 'primary' : 'default',
-                disabled: busy() || !state.value,
+                disabled: busy() || !state.value || !dirty.value,
                 iconName: 'check',
               }),
             ]),

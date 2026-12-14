@@ -1,7 +1,7 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const { Context, Schema } = require('koishi');
+const { Command, Context, Schema } = require('koishi');
 const { DEFAULT_TITLE, PanelStore } = require('./lib/store.cjs');
 const {
   listKoishiCommands,
@@ -9,8 +9,9 @@ const {
   resolveKoishiCommand,
   sessionForFilter,
   canUseKoishiCommand,
+  withInteractionData,
   executeKoishiCommand,
-  syncPanelCommandSchema,
+  createCommandSchemaUpdater,
 } = require('./lib/commands.cjs');
 const { createQQButtonMenuTransport, isBotSender } = require('./lib/qq.cjs');
 const { PanelController } = require('./lib/controller.cjs');
@@ -33,7 +34,7 @@ exports.Config = Schema.intersect([
     bannerHeight: Schema.number().step(1).min(1).default(270).description('横幅展示高度（像素）。'),
   }).description('卡片外观'),
   Schema.object({
-    commandName: Schema.string().pattern(/^[a-zA-Z0-9._-]+$/).default('panel')
+    commandName: Schema.string().pattern(/^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/).default('panel')
       .description('唤出按钮菜单的标准 Koishi 命令名（例如 panel 或 menu）。'),
     openOnBareMention: Schema.boolean().default(true)
       .description('在 QQ 群聊中仅 @ 机器人且不附带文字时自动发送按钮菜单。'),
@@ -64,7 +65,7 @@ exports.Config = Schema.intersect([
         Schema.const('group').description('仅群聊'),
         Schema.const('direct').description('仅私聊'),
       ]).default('both').description('显示范围。'),
-      adminOnly: Schema.boolean().default(false).description('仅管理员可见与可执行。'),
+      adminOnly: Schema.boolean().default(false).description('仅 adminUsers 中的账号可操作。群内仅支持回调，预填或无回调时隐藏。群卡上的文字对群成员可见。'),
       enabled: Schema.boolean().default(true).description('是否启用。'),
     })).default([]).description('自定义扩展按钮。可在控制台「QQ 消息按钮菜单」中调整顺序、配置按钮和实时预览。'),
   }).description('按钮布局'),
@@ -78,15 +79,38 @@ function consoleEntry(packageRoot, baseDir) {
   return path.join(packageRoot, 'client');
 }
 
+function addConsoleListener(scope, name, callback) {
+  const service = scope.console;
+  const dispose = service.addListener(name, callback, { authority: 4 });
+  if (typeof dispose === 'function') {
+    scope.on('dispose', dispose);
+    return;
+  }
+  // Console 5.30 stores listeners without returning a disposer. Never remove a replacement.
+  const listeners = service.listeners;
+  const registered = listeners?.[name];
+  if (registered) scope.on('dispose', () => {
+    if (listeners[name] === registered) delete listeners[name];
+  });
+}
+
 exports.apply = (ctx, rawConfig = {}) => {
   const baseDir = ctx.baseDir || process.cwd();
   const dataDir = path.resolve(baseDir, rawConfig.dataDir || DEFAULT_DATA_DIR);
   const logger = ctx.logger('qq-button-menu');
+  // A bad provider may be queried on every menu open. Log each diagnostic
+  // once per plugin instance and keep session data out of the message.
+  const warnings = new Set();
+  const warnOnce = message => {
+    if (warnings.has(message)) return;
+    warnings.add(message);
+    logger.warn(message);
+  };
   const allowed = new Set((rawConfig.allowedUsers || []).map(u => u.trim()).filter(Boolean));
   const admins = new Set((rawConfig.adminUsers || []).map(u => u.trim()).filter(u => u && u !== '*'));
   const groupChat = rawConfig.groupChat !== false;
   const openOnBareMention = rawConfig.openOnBareMention !== false;
-  const commandName = (rawConfig.commandName || 'panel').trim() || 'panel';
+  const commandName = Command.normalize((rawConfig.commandName || 'panel').trim() || 'panel');
 
   const canAccess = session => {
     if (!session || session.platform !== 'qq' || isBotSender(session)) return false;
@@ -98,59 +122,72 @@ exports.apply = (ctx, rawConfig = {}) => {
     showSections: rawConfig.showSections,
     sections: rawConfig.enabledSections,
     buttons: rawConfig.buttons,
-  });
+  }, warnOnce);
   const transport = createQQButtonMenuTransport(rawConfig, logger);
   const controller = new PanelController({
     store,
+    warn: warnOnce,
     config: rawConfig,
     listCommands: () => listKoishiCommands(ctx),
     findCommand: text => findKoishiCommand(ctx, text),
     resolveCommand: text => resolveKoishiCommand(ctx, text),
-    createFilterSession: session => sessionForFilter(session),
-    canUseCommand: (session, text, command) => canUseKoishiCommand(ctx, session, text, command),
-    executeCommand: (session, text) => executeKoishiCommand(ctx, session, text),
+    createFilterSession: sessionForFilter,
+    canUseCommand: canUseKoishiCommand,
     isAdmin: session => admins.has(session.userId),
-    onSchemaChange: discovered => syncPanelCommandSchema(ctx, discovered),
   });
 
+  const refreshSchema = createCommandSchemaUpdater(ctx);
   let schemaTimer;
   const scheduleSchemaRefresh = () => {
     if (schemaTimer) return;
     schemaTimer = setImmediate(() => {
       schemaTimer = undefined;
-      controller.refreshSchema();
+      try { refreshSchema(); }
+      catch { warnOnce('菜单命令下拉列表更新失败，请检查 Koishi 的动态配置服务。'); }
     });
   };
   scheduleSchemaRefresh();
-  ctx.on?.('ready', scheduleSchemaRefresh);
-  ctx.on?.('command-added', scheduleSchemaRefresh);
-  ctx.on?.('command-removed', scheduleSchemaRefresh);
+  for (const event of ['ready', 'command-added', 'command-updated', 'command-removed']) {
+    ctx.on(event, scheduleSchemaRefresh);
+  }
 
   const sendPanel = async session => {
-    if (!canAccess(session)) return false;
+    if (!canAccess(session) || !ctx.filter(session)) return false;
     return transport.sendPanel(session, controller.buildPanel(session));
   };
 
   const service = {
     send: sendPanel,
     registerProvider: provider => controller.registerProvider(provider),
-    wrapInteractionSession: (session, eventId) => transport.wrapInteractionSession(session, eventId),
+    wrapInteractionSession: transport.wrapInteractionSession,
     panelState: () => controller.panelState(),
   };
   Object.defineProperty(service, Context.current, { value: ctx, enumerable: false });
   ctx.set('qqButtonMenu', service);
 
-  const scope = ctx.intersect ? ctx.intersect(canAccess) : ctx;
-  scope.command(commandName, '打开 QQ 消息按钮菜单')
-    .alias('/' + commandName)
-    .action(async ({ session }) => {
-      const sent = await sendPanel(session);
-      if (!sent) return '当前会话暂不支持发送 QQ 消息按钮菜单。';
-    });
+  // Koishi reuses existing commands, including aliases, when command() is called again.
+  const conflict = [commandName, '/' + commandName].find(name =>
+    ctx.$commander.get(name) || ctx.$commander.resolve(name));
+  if (conflict) {
+    logger.warn('命令或别名 %s 已被占用，已跳过菜单命令注册。请修改 commandName。', conflict);
+  } else {
+    ctx.intersect(canAccess).command(commandName, '打开 QQ 消息按钮菜单')
+      .alias('/' + commandName)
+      .action(async ({ session }) => {
+        const sent = await sendPanel(session);
+        if (!sent) return '当前会话暂不支持发送 QQ 消息按钮菜单。';
+      });
+  }
 
   ctx.on('interaction/button', session => {
-    if (!groupChat) return;
-    return transport.handleButton(session, (clickSession, payload) => controller.resolveCallback(clickSession, payload));
+    if (!groupChat || !canAccess(session)) return;
+    return transport.handleButton(session, (actor, { kind, data }, dispatch) => {
+      if (kind === 'section') {
+        return withInteractionData(actor, undefined, () => dispatch(controller.resolveSection(actor, data)));
+      }
+      const text = controller.callbackCommand(actor, data);
+      if (text) return executeKoishiCommand(ctx, actor, text, dispatch);
+    });
   });
 
   if (openOnBareMention && groupChat) {
@@ -164,9 +201,9 @@ exports.apply = (ctx, rawConfig = {}) => {
 
   ctx.inject?.(['console'], scope => {
     scope.console.addEntry(consoleEntry(__dirname, baseDir));
-    scope.console.addListener('qq-button-menu/state', async () => controller.panelState(), { authority: 4 });
-    scope.console.addListener('qq-button-menu/save', async payload => controller.savePanel(payload), { authority: 4 });
-    scope.console.addListener('qq-button-menu/reset', async () => controller.resetPanel(), { authority: 4 });
+    addConsoleListener(scope, 'qq-button-menu/state', async () => controller.panelState());
+    addConsoleListener(scope, 'qq-button-menu/save', async payload => controller.savePanel(payload));
+    addConsoleListener(scope, 'qq-button-menu/reset', async () => controller.resetPanel());
   });
 
   ctx.on('dispose', () => {

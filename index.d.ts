@@ -81,6 +81,8 @@ export interface PanelState extends Record<string, unknown> {
   quickLabel: string;
   hasBanner: boolean;
   overridden: boolean;
+  /** null follows all providers, [] hides all, other lists may include offline sections. */
+  sectionSelection?: readonly string[] | null;
   sections: PanelSectionState[];
   buttons: PanelButtonState[];
   discovered: PanelDiscoveredCommand[];
